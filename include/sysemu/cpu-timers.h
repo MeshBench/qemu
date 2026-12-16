@@ -65,6 +65,18 @@ int64_t icount_to_ns(int64_t icount);
  */
 bool icount_configure(QemuOpts *opts, Error **errp);
 
+/*
+ * icount_exact_io: whether a device access must see the exact instruction
+ * count. True by default, which makes an access from the middle of a TB
+ * rewind and re-run it as a TB ending at the access. False (-icount
+ * exact-io=off) lets the access go ahead with the count as of the TB's start,
+ * at most one TB out: a polling guest then costs a fraction of what it does
+ * exactly, and the timing is still deterministic for a given guest, but no
+ * longer the same as with exact-io=on, so it cannot be used with record and
+ * replay.
+ */
+extern bool icount_exact_io;
+
 /* used by tcg vcpu thread to calc icount budget */
 int64_t icount_round(int64_t count);
 

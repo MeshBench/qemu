@@ -798,6 +798,10 @@ static void esp32_machine_init_radio(Esp32SocState *ss, const char *bridge,
 
     qdev_prop_set_string(radio, "bridge", bridge);
     qdev_prop_set_uint8(radio, "cs", cs);
+    /* The data RAM, so the device can report how much of it the firmware has
+     * written. */
+    qdev_prop_set_uint32(radio, "ram-base", esp32_memmap[ESP32_MEMREGION_DRAM].base);
+    qdev_prop_set_uint32(radio, "ram-size", esp32_memmap[ESP32_MEMREGION_DRAM].size);
     /* UART0, so the engine can be told what rate the console has been set to.
      * See the same line in esp32s3.c: which port a board's Serial is on is the
      * firmware's choice, so the machine reports the UART and whoever knows the

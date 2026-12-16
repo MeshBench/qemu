@@ -16,7 +16,8 @@
  *
  * The library comes from MESHBENCH_RADIO_LIB and the receiver's noise seed from
  * MESHBENCH_NOISE_SEED, because both are decided by whoever started this
- * emulator rather than by the board being emulated.
+ * emulator rather than by the board being emulated. MESHBENCH_RADIO_LOCKSTEP=1
+ * holds the board to the engine's clock, under -icount.
  *
  * There used to be a third process here. The chip lived in `radioserver`, and
  * this device forwarded every clocked byte to it over a socket and read the
@@ -41,6 +42,10 @@
 #include "qemu/main-loop.h"
 #include "io/channel-socket.h"
 #include "qemu/sockets.h"
+#include "qemu/timer.h"
+#include "exec/address-spaces.h"
+#include "exec/memory.h"
+#include "sysemu/cpu-timers.h"
 
 #include <gmodule.h>
 #include "hw/char/esp32_uart.h"
@@ -81,6 +86,16 @@ typedef struct {
     uint8_t rx_gain_reg;
     uint8_t fem_at_tx;
     uint16_t dio1_mask;
+    uint8_t cad_symbol_num;
+    uint8_t cad_det_peak;
+    uint8_t cad_det_min;
+    uint8_t cad_exit_mode;
+    uint16_t sync_word;
+    uint8_t low_data_rate_optimize;
+    uint8_t packet_type;
+    uint8_t fallback_mode;
+    uint8_t regulator_mode;     /* 0 LDO, 1 DC-DC: receive costs nearly twice
+                                 * as much on the first */
 } vsx_state;
 
 typedef struct {
@@ -90,7 +105,25 @@ typedef struct {
     uint32_t spurious_raises;
     uint32_t preamble_raises;
     uint32_t frames_dropped;
+    uint32_t irq_suppressed;    /* ABI 1.4: what IrqMask kept out */
 } vsx_counters;
+
+/*
+ * The part's time in each physical state, ABI 1.10: what the engine prices
+ * into current for the board the chip sits on. Read through its own buffer
+ * for the reason the two above are.
+ */
+typedef struct {
+    uint64_t sleep_cold_us, sleep_warm_us, stby_rc_us, stby_xosc_us, fs_us;
+    uint64_t rx_boosted_us, rx_saving_us, tx_us, cad_us;
+    uint64_t tx_us_by_dbm[40];  /* index 0 at -17 dBm */
+    uint32_t wakes_cold, wakes_warm, sniff_windows;
+} vsx_power;
+
+typedef union {
+    vsx_power p;
+    uint8_t pad[1024];
+} SX1262PowerBuf;
 
 /*
  * Both structs are append-only, and a library newer than this file writes as
@@ -130,6 +163,11 @@ typedef struct {
     void (*get_state)(const vsx_chip *chip, vsx_state *out);
     void (*get_counters)(const vsx_chip *chip, vsx_counters *out);
     void (*set_noise_seed)(vsx_chip *chip, uint64_t seed);
+    /* Optional: absent from a chip older than ABI 1.10, and then the record
+     * stops before the power tail rather than claiming a radio that drew
+     * nothing. */
+    void (*get_power)(vsx_chip *chip, vsx_power *out);
+    int minor;
 } SX1262Lib;
 
 /*
@@ -151,6 +189,13 @@ enum {
 
 /* The stats record, whose layout the engine reads on length. */
 #define ENGINE_STATS_LEN 43
+/* Where the record goes on to, from a chip that counts suppressed interrupts:
+ * that count, a capabilities byte, the CPU's clock and the chip's, whether the
+ * two are held together, and then the power tail. The layout is Renode's
+ * peripheral's, byte for byte, so the engine reads one shape. */
+#define ENGINE_STATS_FULL 57
+#define ENGINE_POWER_LEN (9 * 8 + 3 * 4 + 40 * 4 + 8 + 4 + 1)
+#define SX1262_ABI_IRQ_SUPPRESSED 4
 
 struct SX1262State {
     SSIPeripheral parent_obj;
@@ -162,6 +207,24 @@ struct SX1262State {
 
     QIOChannelSocket *sock;
     uint32_t sim_ms;            /* the last instant the engine ticked us to */
+
+    /*
+     * Lockstep, under -icount only. The chip is ticked in the guest's own
+     * virtual time, a millisecond at a time, and the CPU is held at each
+     * millisecond until the engine has granted it; the engine's tick is
+     * acknowledged once the CPU has reached it. See sx1262_lockstep_ms.
+     */
+    bool lockstep;
+    uint32_t ram_base;
+    uint32_t ram_size;
+    uint8_t *ram;
+    uint32_t ram_used;
+    uint32_t ram_counted_ms;
+    QEMUTimer *ms_timer;
+    int64_t start_ns;           /* the virtual clock when the chip started */
+    uint32_t granted;           /* the furthest instant the engine allowed */
+    bool ack_due;
+    uint32_t ack_to;
 
     bool cs_active;
     bool fem_level;
@@ -247,6 +310,11 @@ static bool sx1262_bind(SX1262Lib *lib, const char *path, Error **errp)
         lib->module = NULL;
         return false;
     }
+    lib->minor = minor;
+    if (minor < 10 ||
+        !g_module_symbol(lib->module, "vsx_get_power", (gpointer *)&lib->get_power)) {
+        lib->get_power = NULL;
+    }
     return true;
 }
 
@@ -287,6 +355,14 @@ static void sx1262_put32(uint8_t *p, uint32_t v)
     p[3] = v;
 }
 
+static uint32_t sx1262_ram_used(SX1262State *s);
+
+static void sx1262_put64(uint8_t *p, uint64_t v)
+{
+    sx1262_put32(p, (uint32_t)(v >> 32));
+    sx1262_put32(p + 4, (uint32_t)v);
+}
+
 static void sx1262_put16(uint8_t *p, uint16_t v)
 {
     p[0] = v >> 8;
@@ -303,11 +379,55 @@ static void sx1262_put16(uint8_t *p, uint16_t v)
  * emulated node and a native one reporting different shapes would make every
  * comparison between them a comparison of our own code.
  */
+/*
+ * The power tail: the chip's time in each state, its wakes, transmit time by
+ * output power, and what the CPU executed. Instructions are counted only under
+ * -icount, where each one is a fixed slice of virtual time; without it the
+ * count and the rate are zero, which the engine reads as "not said" and prices
+ * the CPU as running throughout rather than guessing.
+ */
+static size_t sx1262_power_tail(SX1262State *s, uint8_t *b, uint8_t regulator)
+{
+    SX1262PowerBuf pw = { };
+    const uint64_t *states[] = {
+        &pw.p.sleep_cold_us, &pw.p.sleep_warm_us, &pw.p.stby_rc_us,
+        &pw.p.stby_xosc_us, &pw.p.fs_us, &pw.p.rx_boosted_us,
+        &pw.p.rx_saving_us, &pw.p.tx_us, &pw.p.cad_us,
+    };
+    uint64_t insns = 0;
+    uint32_t mips = 0;
+    size_t at = 0;
+    int i;
+
+    s->lib.get_power(s->chip, &pw.p);
+    for (i = 0; i < ARRAY_SIZE(states); i++, at += 8) {
+        sx1262_put64(&b[at], *states[i]);
+    }
+    sx1262_put32(&b[at], pw.p.wakes_cold);
+    sx1262_put32(&b[at + 4], pw.p.wakes_warm);
+    sx1262_put32(&b[at + 8], pw.p.sniff_windows);
+    at += 12;
+    for (i = 0; i < 40; i++, at += 4) {
+        sx1262_put32(&b[at], (uint32_t)(pw.p.tx_us_by_dbm[i] / 1000));
+    }
+    if (icount_enabled()) {
+        int64_t ns = icount_to_ns(1);
+
+        insns = (uint64_t)icount_get_raw();
+        mips = ns > 0 ? (uint32_t)(1000 / ns) : 0;
+    }
+    sx1262_put64(&b[at], insns);
+    sx1262_put32(&b[at + 8], mips);
+    b[at + 12] = regulator;
+    return at + 13;
+}
+
 static void sx1262_send_stats(SX1262State *s)
 {
     SX1262StateBuf st = { };
     SX1262CountersBuf ct = { };
-    uint8_t sb[ENGINE_STATS_LEN];
+    uint8_t sb[ENGINE_STATS_FULL + ENGINE_POWER_LEN + 8] = { };
+    size_t len = ENGINE_STATS_LEN;
 
     s->lib.get_state(s->chip, &st.s);
     s->lib.get_counters(s->chip, &ct.c);
@@ -347,7 +467,30 @@ static void sx1262_send_stats(SX1262State *s)
      * number that means nothing. */
     sx1262_put32(&sb[39], s->console_uart ? s->console_uart->baud_rate : 0);
 
-    sx1262_send_msg(s, ENGINE_RADIO_STATS, sb, sizeof(sb));
+    if (s->lib.minor >= SX1262_ABI_IRQ_SUPPRESSED) {
+        int64_t cpu_ms = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->start_ns) / SCALE_MS;
+
+        sx1262_put32(&sb[43], ct.c.irq_suppressed);
+        /* No capabilities: this device takes neither the signal before each
+         * frame nor failed frames. */
+        sb[47] = 0;
+        /* The two clocks. Running free, the chip is ticked on the engine's
+         * time and the CPU on QEMU's virtual clock, which a busy host holds
+         * back; in lockstep they are the same millisecond. */
+        sx1262_put32(&sb[48], (uint32_t)MAX(0, MIN(cpu_ms, UINT32_MAX)));
+        sx1262_put32(&sb[52], s->sim_ms);
+        sb[56] = s->lockstep ? 1 : 0;
+        len = ENGINE_STATS_FULL;
+        if (s->lib.get_power) {
+            len += sx1262_power_tail(s, &sb[len], st.s.regulator_mode);
+            /* After the power tail: data RAM written, and how much there is. */
+            sx1262_put32(&sb[len], sx1262_ram_used(s));
+            sx1262_put32(&sb[len + 4], s->ram ? s->ram_size : 0);
+            len += 8;
+        }
+    }
+
+    sx1262_send_msg(s, ENGINE_RADIO_STATS, sb, len);
 }
 
 static void sx1262_engine_down(SX1262State *s, const char *why)
@@ -412,6 +555,9 @@ static void sx1262_tick(SX1262State *s, uint32_t to_ms)
     }
 }
 
+static void sx1262_grant(SX1262State *s, uint32_t to_ms);
+static void sx1262_ack_if_reached(SX1262State *s);
+
 /*
  * One message from the engine.
  *
@@ -421,23 +567,22 @@ static void sx1262_tick(SX1262State *s, uint32_t to_ms)
  * cannot run at once, and the DIO1 callback below can drive an interrupt line
  * directly instead of bouncing through a bottom half.
  */
-static void sx1262_engine_readable(void *opaque)
+static bool sx1262_engine_message(SX1262State *s)
 {
-    SX1262State *s = SX1262(opaque);
     uint8_t hdr[3];
     g_autofree uint8_t *payload = NULL;
     size_t n;
 
     if (!sx1262_read_all(s, hdr, sizeof(hdr))) {
         sx1262_engine_down(s, "the engine went away");
-        return;
+        return false;
     }
     n = ((size_t)hdr[1] << 8) | hdr[2];
     if (n > 0) {
         payload = g_malloc(n);
         if (!sx1262_read_all(s, payload, n)) {
             sx1262_engine_down(s, "the engine went away mid-message");
-            return;
+            return false;
         }
     }
 
@@ -463,9 +608,15 @@ static void sx1262_engine_readable(void *opaque)
 
     case ENGINE_TICK:
         if (n == 4) {
-            sx1262_tick(s, ((uint32_t)payload[0] << 24) |
-                           ((uint32_t)payload[1] << 16) |
-                           ((uint32_t)payload[2] << 8) | payload[3]);
+            uint32_t to = ((uint32_t)payload[0] << 24) |
+                          ((uint32_t)payload[1] << 16) |
+                          ((uint32_t)payload[2] << 8) | payload[3];
+
+            if (s->lockstep) {
+                sx1262_grant(s, to);
+            } else {
+                sx1262_tick(s, to);
+            }
         }
         break;
 
@@ -477,18 +628,156 @@ static void sx1262_engine_readable(void *opaque)
          * node then reported "radio init failed: -2", which points at wiring. */
         break;
     }
+    return true;
 }
 
-/* ---- the pins ---- */
+static void sx1262_engine_readable(void *opaque)
+{
+    sx1262_engine_message(SX1262(opaque));
+}
+
+/* ---- RAM used ---- */
 
 /*
- * DIO1, pushed by the chip.
- *
- * MeshCore reads a received packet only from the interrupt this line raises:
- * RadioLibWrapper::recvRaw is gated on a flag set solely by
- * setPacketReceivedAction. A chip that receives perfectly and has no wire to
- * say so is a node that never forwards anything.
+ * The firmware's data RAM is filled with one byte before the CPU starts, and
+ * what no longer holds it is RAM the firmware has written: its statics, the
+ * heap it has handed out, the stack it has reached. A high-water mark, then,
+ * not what is in use now: freed heap stays counted. 0xA5 because it is what
+ * FreeRTOS fills a new task's stack with to find that stack's own high-water
+ * mark, so a stack's unused depth reads as untouched here too rather than as
+ * written by the fill.
  */
+#define SX1262_RAM_FILL 0xA5
+
+static uint8_t *sx1262_ram_ptr(SX1262State *s)
+{
+    MemoryRegionSection sec;
+    uint8_t *p = NULL;
+
+    if (!s->ram_size) {
+        return NULL;
+    }
+    sec = memory_region_find(get_system_memory(), s->ram_base, s->ram_size);
+    if (sec.mr && memory_region_is_ram(sec.mr) &&
+        int128_get64(sec.size) >= s->ram_size) {
+        p = (uint8_t *)memory_region_get_ram_ptr(sec.mr) +
+            sec.offset_within_region;
+    }
+    if (sec.mr) {
+        memory_region_unref(sec.mr);
+    }
+    return p;
+}
+
+static void sx1262_ram_fill(SX1262State *s)
+{
+    s->ram = sx1262_ram_ptr(s);
+    if (s->ram) {
+        memset(s->ram, SX1262_RAM_FILL, s->ram_size);
+    }
+}
+
+/* Counted at most once a second of the chip's time: a scan of the ESP32-S3's
+ * 1.4 MB at every acknowledged millisecond would cost more than the CPU. */
+static uint32_t sx1262_ram_used(SX1262State *s)
+{
+    uint32_t i, n = 0;
+
+    if (!s->ram) {
+        return 0;
+    }
+    if (s->ram_counted_ms && s->sim_ms - s->ram_counted_ms < 1000) {
+        return s->ram_used;
+    }
+    for (i = 0; i < s->ram_size; i++) {
+        n += s->ram[i] != SX1262_RAM_FILL;
+    }
+    s->ram_used = n;
+    s->ram_counted_ms = s->sim_ms ? s->sim_ms : 1;
+    return n;
+}
+
+/* ---- lockstep ---- */
+
+/* The engine and this board, both stopped holding each other: the engine has
+ * gone, so the board runs free rather than waiting on it for ever. */
+static void sx1262_release(SX1262State *s)
+{
+    s->lockstep = false;
+    s->ack_due = false;
+}
+
+/*
+ * One millisecond of the guest's virtual time.
+ *
+ * Runs under the big QEMU lock, from whichever thread found the deadline due,
+ * and that lock is what holds the CPU: under -icount the vCPU stops at the
+ * next timer deadline and cannot pass it without the lock, so the deadline is
+ * re-armed before anything here waits. While the engine has not granted this
+ * millisecond, this waits on the socket; every message read meanwhile is
+ * handled in order, so frames and channel state arrive exactly as they would
+ * running free.
+ */
+static void sx1262_lockstep_ms(void *opaque)
+{
+    SX1262State *s = SX1262(opaque);
+
+    s->sim_ms++;
+    s->lib.tick(s->chip, s->sim_ms);
+    sx1262_drain_tx(s);
+    timer_mod(s->ms_timer, s->start_ns + (int64_t)(s->sim_ms + 1) * SCALE_MS);
+    sx1262_ack_if_reached(s);
+    while (s->lockstep && s->sock) {
+        GPollFD p = { .fd = s->sock->fd, .events = G_IO_IN };
+        /* Take what has arrived without waiting; wait only when the CPU has
+         * caught up with what the engine allowed. */
+        int wait = s->sim_ms >= s->granted ? 1000 : 0;
+        int r = g_poll(&p, 1, wait);
+
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r == 0 && wait == 0) {
+            break;
+        }
+        if (r == 0) {
+            continue; /* still waiting on the engine's next tick */
+        }
+        if (r < 0 || !sx1262_engine_message(s)) {
+            sx1262_release(s);
+            break;
+        }
+    }
+}
+
+/* The engine allows the board up to this instant; it is told the board got
+ * there once the CPU has. */
+static void sx1262_grant(SX1262State *s, uint32_t to_ms)
+{
+    if (to_ms > s->granted) {
+        s->granted = to_ms;
+    }
+    s->ack_due = true;
+    s->ack_to = to_ms;
+    sx1262_ack_if_reached(s);
+}
+
+static void sx1262_ack_if_reached(SX1262State *s)
+{
+    uint8_t ack[4];
+
+    if (!s->ack_due || s->sim_ms < s->ack_to) {
+        return;
+    }
+    s->ack_due = false;
+    sx1262_send_stats(s);
+    sx1262_put32(ack, s->ack_to);
+    if (!sx1262_send_msg(s, ENGINE_ACK, ack, sizeof(ack))) {
+        sx1262_engine_down(s, "the engine stopped listening");
+        sx1262_release(s);
+    }
+}
+
 static void sx1262_dio1(void *user, int asserted)
 {
     SX1262State *s = SX1262(user);
@@ -574,8 +863,11 @@ static bool sx1262_join_engine(SX1262State *s, Error **errp)
      * emulated node in step with the engine rather than racing it. */
     qio_channel_set_blocking(QIO_CHANNEL(s->sock), true, NULL);
     /* On the main loop rather than on a thread of our own: see the note above
-     * sx1262_engine_readable. */
-    qemu_set_fd_handler(s->sock->fd, sx1262_engine_readable, NULL, s);
+     * sx1262_engine_readable. In lockstep the millisecond timer reads the
+     * engine instead, and a second reader would take messages from under it. */
+    if (!s->lockstep) {
+        qemu_set_fd_handler(s->sock->fd, sx1262_engine_readable, NULL, s);
+    }
     return true;
 }
 
@@ -584,6 +876,7 @@ static void sx1262_realize(SSIPeripheral *dev, Error **errp)
     SX1262State *s = SX1262(dev);
     const char *lib_path = getenv("MESHBENCH_RADIO_LIB");
     const char *seed = getenv("MESHBENCH_NOISE_SEED");
+    const char *step = getenv("MESHBENCH_RADIO_LOCKSTEP");
 
     if (!lib_path || !*lib_path) {
         error_setg(errp, "sx1262: set MESHBENCH_RADIO_LIB to the "
@@ -610,6 +903,31 @@ static void sx1262_realize(SSIPeripheral *dev, Error **errp)
     }
     s->lib.set_dio1_callback(s->chip, sx1262_dio1, s);
 
+    s->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    sx1262_ram_fill(s);
+    /* Decided by whoever started the emulator, as the library and the seed
+     * are, so the boards need no machine option of their own. */
+    if (step && strcmp(step, "1") == 0) {
+        s->lockstep = true;
+    }
+    /* Lockstep needs instructions to be the clock: without -icount the
+     * virtual clock follows the host, and holding it would hold nothing. */
+    if (s->lockstep && !icount_enabled()) {
+        warn_report("sx1262: lockstep needs -icount; this board runs free");
+        s->lockstep = false;
+    }
+    if (s->lockstep && !(s->bridge && *s->bridge)) {
+        s->lockstep = false;
+    }
+#ifdef _WIN32
+    /* The hold waits on the engine's socket, and a Windows socket cannot be
+     * polled the way the rest of this file reads it. */
+    if (s->lockstep) {
+        warn_report("sx1262: lockstep is not available on Windows; this board runs free");
+        s->lockstep = false;
+    }
+#endif
+
     if (s->bridge && *s->bridge) {
         if (!sx1262_join_engine(s, errp)) {
             s->lib.destroy(s->chip);
@@ -634,12 +952,22 @@ static void sx1262_realize(SSIPeripheral *dev, Error **errp)
      * emulated node a different radio from a native one. */
     qemu_set_irq(s->busy_out, s->lib.busy(s->chip));
     qemu_set_irq(s->dio1_out, 0);
+
+    if (s->lockstep) {
+        s->ms_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sx1262_lockstep_ms, s);
+        timer_mod(s->ms_timer, s->start_ns + SCALE_MS);
+    }
 }
 
 static void sx1262_unrealize(DeviceState *dev)
 {
     SX1262State *s = SX1262(dev);
 
+    if (s->ms_timer) {
+        timer_free(s->ms_timer);
+        s->ms_timer = NULL;
+    }
+    sx1262_release(s);
     sx1262_engine_down(s, "the node is shutting down");
     if (s->chip) {
         s->lib.destroy(s->chip);
@@ -668,6 +996,10 @@ static const VMStateDescription vmstate_sx1262 = {
 
 static Property sx1262_properties[] = {
     DEFINE_PROP_STRING("bridge", SX1262State, bridge),
+    /* Hold the board to the engine's clock; needs -icount. */
+    DEFINE_PROP_BOOL("lockstep", SX1262State, lockstep, false),
+    DEFINE_PROP_UINT32("ram-base", SX1262State, ram_base, 0),
+    DEFINE_PROP_UINT32("ram-size", SX1262State, ram_size, 0),
     DEFINE_PROP_LINK("console-uart", SX1262State, console_uart,
                      TYPE_ESP32_UART, ESP32UARTState *),
     DEFINE_PROP_END_OF_LIST(),

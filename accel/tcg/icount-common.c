@@ -45,6 +45,7 @@
  * is TCG-specific, and does not need to be built for other accels.
  */
 static bool icount_sleep = true;
+bool icount_exact_io = true;
 /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
 #define MAX_ICOUNT_SHIFT 10
 
@@ -107,7 +108,7 @@ static int64_t icount_get_raw_locked(void)
     CPUState *cpu = current_cpu;
 
     if (cpu && cpu->running) {
-        if (!cpu->neg.can_do_io) {
+        if (!cpu->neg.can_do_io && icount_exact_io) {
             error_report("Bad icount read");
             exit(1);
         }
@@ -420,6 +421,12 @@ bool icount_configure(QemuOpts *opts, Error **errp)
     bool sleep = qemu_opt_get_bool(opts, "sleep", true);
     bool align = qemu_opt_get_bool(opts, "align", false);
     long time_shift = -1;
+
+    icount_exact_io = qemu_opt_get_bool(opts, "exact-io", true);
+    if (!icount_exact_io && qemu_opt_get(opts, "rr")) {
+        error_setg(errp, "exact-io=off and record/replay are incompatible");
+        return false;
+    }
 
     if (!option) {
         if (qemu_opt_get(opts, "align") != NULL) {
