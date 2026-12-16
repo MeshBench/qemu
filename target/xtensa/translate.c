@@ -330,6 +330,16 @@ static bool gen_check_cpenable(DisasContext *dc, uint32_t cp_mask)
 
 static int gen_postprocess(DisasContext *dc, int slot);
 
+/*
+ * A jump whose target is not known at translation time, or is on another
+ * page, and that has no reason to go back to the main loop: the next TB is
+ * looked up from generated code. Without it every call return and every
+ * indirect jump left the TB for cpu_exec_loop, which cost more than the
+ * code it ran. -1 still means exit, for the ops that change what a TB was
+ * translated under.
+ */
+#define SLOT_LOOKUP (-2)
+
 static void gen_jump_slot(DisasContext *dc, TCGv dest, int slot)
 {
     tcg_gen_mov_i32(cpu_pc, dest);
@@ -337,11 +347,17 @@ static void gen_jump_slot(DisasContext *dc, TCGv dest, int slot)
         tcg_gen_mov_i32(cpu_SR[ICOUNT], dc->next_icount);
     }
     if (dc->op_flags & XTENSA_OP_POSTPROCESS) {
+        if (slot == SLOT_LOOKUP &&
+            (dc->op_flags & XTENSA_OP_CHECK_INTERRUPTS)) {
+            slot = -1;
+        }
         slot = gen_postprocess(dc, slot);
     }
     if (slot >= 0) {
         tcg_gen_goto_tb(slot);
         tcg_gen_exit_tb(dc->base.tb, slot);
+    } else if (slot == SLOT_LOOKUP) {
+        tcg_gen_lookup_and_goto_ptr();
     } else {
         tcg_gen_exit_tb(NULL, 0);
     }
@@ -350,12 +366,15 @@ static void gen_jump_slot(DisasContext *dc, TCGv dest, int slot)
 
 static void gen_jump(DisasContext *dc, TCGv dest)
 {
-    gen_jump_slot(dc, dest, -1);
+    gen_jump_slot(dc, dest, SLOT_LOOKUP);
 }
 
 static int adjust_jump_slot(DisasContext *dc, uint32_t dest, int slot)
 {
-    return translator_use_goto_tb(&dc->base, dest) ? slot : -1;
+    if (slot < 0 || translator_use_goto_tb(&dc->base, dest)) {
+        return slot;
+    }
+    return SLOT_LOOKUP;
 }
 
 static void gen_jumpi(DisasContext *dc, uint32_t dest, int slot)
@@ -384,10 +403,10 @@ static bool gen_check_loop_end(DisasContext *dc, int slot)
         if (dc->lbeg_off) {
             gen_jumpi(dc, dc->base.pc_next - dc->lbeg_off, slot);
         } else {
-            gen_jump(dc, cpu_SR[LBEG]);
+            gen_jump_slot(dc, cpu_SR[LBEG], slot < 0 ? -1 : SLOT_LOOKUP);
         }
         gen_set_label(label);
-        gen_jumpi(dc, dc->base.pc_next, -1);
+        gen_jumpi(dc, dc->base.pc_next, slot < 0 ? -1 : SLOT_LOOKUP);
         return true;
     }
     return false;
@@ -1452,7 +1471,7 @@ static void translate_callxw(DisasContext *dc, const OpcodeArg arg[],
     TCGv_i32 tmp = tcg_temp_new_i32();
 
     tcg_gen_mov_i32(tmp, arg[0].in);
-    gen_callw_slot(dc, par[0], tmp, -1);
+    gen_callw_slot(dc, par[0], tmp, SLOT_LOOKUP);
 }
 
 static void translate_clamps(DisasContext *dc, const OpcodeArg arg[],
