@@ -183,6 +183,11 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
   'esp32s3_rng.c',
   'esp32s3_saradc.c',
   'esp32s3_rfstub.c',
+  'esp32s3_wifi.c',
+  'esp32_wifi_ap.c',
+  'esp32_wifi_wpa.c',
+  'esp32_wlan_packet.c',
+  'esp32_phya.c',
   'esp32s3_pms.c',
   'esp_hmac.c',
   'esp32s3_hmac.c'

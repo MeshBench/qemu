@@ -55,6 +55,8 @@
 #include "hw/ssi/ssi.h"
 
 #include "hw/nvram/esp32s3_efuse.h"
+#include "hw/misc/esp32s3_wifi.h"
+#include "hw/misc/esp32_phya.h"
 #include "hw/xtensa/esp32s3_clk.h"
 #include "hw/dma/esp32s3_gdma.h"
 #include "hw/misc/esp32s3_sha.h"
@@ -524,12 +526,46 @@ static void esp32s3_machine_init_radio(Esp32s3SocState *ss, const char *bridge,
     }
 }
 
+/* Wi-Fi, when the command line asks for it with -nic ...,model=esp32s3_wifi.
+ * It takes the place of the MAC stub - which said the MAC started and sent
+ * nothing - and the PHY's status block beside it, so the frames the firmware
+ * queues reach the access point on our side and the replies reach it. The
+ * MAC and the Ethernet controller share an interrupt source on this part,
+ * so a board has one or the other. */
+#define ESP32S3_WIFI_BASE 0x60033000
+
+static bool esp32s3_init_wifi(Esp32s3SocState *ms)
+{
+    NICInfo *nd = qemu_find_nic_info(TYPE_ESP32S3_WIFI, false, NULL);
+    if (!nd) {
+        return false;
+    }
+    MemoryRegion *sys_mem = get_system_memory();
+    DeviceState *wifi = qdev_new(TYPE_ESP32S3_WIFI);
+    qdev_set_nic_properties(wifi, nd);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(wifi), &error_fatal);
+    memory_region_add_subregion_overlap(sys_mem, ESP32S3_WIFI_BASE,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(wifi), 0), 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(wifi), 0,
+        qdev_get_gpio_in(DEVICE(&ms->intmatrix), ETS_WIFI_MAC_INTR_SOURCE));
+
+    DeviceState *phya = qdev_new(TYPE_ESP32_PHYA);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(phya), &error_fatal);
+    memory_region_add_subregion_overlap(sys_mem, ESP32S3_WIFI_BASE + 0x1000,
+        sysbus_mmio_get_region(SYS_BUS_DEVICE(phya), 0), 1);
+    return true;
+}
+
 static void esp32s3_init_openeth(Esp32s3SocState *ms)
 {
     MemoryRegion* mr = NULL;
     SysBusDevice* sbd = NULL;
 
     MemoryRegion* sys_mem = get_system_memory();
+
+    if (esp32s3_init_wifi(ms)) {
+        return;
+    }
 
     /* Create a new OpenCores Ethernet component */
     DeviceState* open_eth_dev = qemu_create_nic_device("open_eth", true, NULL);

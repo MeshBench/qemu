@@ -31,6 +31,9 @@
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 
+/* The channel the Wi-Fi model answers on, kept by esp32_wifi_ap.c. */
+extern int esp32_wifi_channel;
+
 #define TYPE_ESP32S3_RFSTUB "misc.esp32s3.rfstub"
 OBJECT_DECLARE_SIMPLE_TYPE(Esp32s3RfStubState, ESP32S3_RFSTUB)
 
@@ -158,6 +161,18 @@ static void esp32s3_rfstub_write(void *opaque, hwaddr addr, uint64_t value,
     Esp32s3RfStubState *s = ESP32S3_RFSTUB(opaque);
     const hwaddr word_off = addr & ~(hwaddr)3;
     const unsigned shift = (addr & 3) * 8;
+
+    /* The PHY tunes the radio through the analog bus, and the Wi-Fi model's
+     * access point answers on whatever it was tuned to: the synthesiser's
+     * divider is in bits 20-27, five steps a channel from seven. The C3's
+     * PHY does the same at the same place (lcgamboa's esp32c3_ana.c). */
+    if (s->base == 0x6000E000 && word_off == 0x150 && size >= 4) {
+        int v = (value & 0x0FF00000) >> 20;
+        int ch = (v - 7) / 5;
+        if (ch >= 1 && ch <= 14) {
+            esp32_wifi_channel = ch;
+        }
+    }
 
     if (size >= 4) {
         s->reg[word_off / 4] = (uint32_t)value;
