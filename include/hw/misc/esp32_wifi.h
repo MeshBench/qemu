@@ -43,6 +43,10 @@ typedef struct Esp32WifiState {
     uint32_t receive_queue_count;
     NICConf conf;
     NICState *nic;
+    /* The guest's own SoftAP on a network of its own (ap-netdev), whose
+     * addresses are the guest's choosing; without it, the station's. */
+    NICConf ap_conf;
+    NICState *ap_nic;
     // various timers
     QEMUTimer *beacon_timer;
     QEMUTimer *inject_timer;

@@ -290,7 +290,7 @@ static bool esp32_softap_frame(Esp32WifiState *s, struct mac80211_frame *frame)
                 memcpy(&ethernet_frame[32], softap.peer, 6);
             }
         }
-        qemu_send_packet(qemu_get_queue(s->nic), ethernet_frame, size + 14);
+        qemu_send_packet(qemu_get_queue(s->ap_nic ? s->ap_nic : s->nic), ethernet_frame, size + 14);
     }
     return true;
 }
@@ -309,7 +309,7 @@ static bool esp32_softap_receive(Esp32WifiState *s, const uint8_t *buf, size_t s
      * used the station's MAC: its frames go in as the station's, and the
      * station's come back to it. */
     if (!native && (softap.native || softap.state != SOFTAP_ASSOCIATED ||
-                    s->ap_state == Esp32_WLAN__STATE_ASSOCIATED)) {
+                    (!s->ap_nic && s->ap_state == Esp32_WLAN__STATE_ASSOCIATED))) {
         return false;
     }
     if (softap.state != SOFTAP_ASSOCIATED) {
@@ -694,7 +694,7 @@ static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
     if (!s) {
         return -1;
     }
-    if (esp32_softap_receive(s, buf, size)) {
+    if (!s->ap_nic && esp32_softap_receive(s, buf, size)) {
         return size;
     }
     if (s->mode == Esp32_Mode_Station && esp32_wpa_enabled() && !esp32_wpa_open()) {
@@ -843,6 +843,25 @@ static ssize_t Esp32_WLAN_receive(NetClientState *ncs,
 }
 static void Esp32_WLAN_cleanup(NetClientState *ncs) { }
 
+/* A frame from the SoftAP's own network: only ever the SoftAP's. */
+static ssize_t esp32_softap_net_receive(NetClientState *ncs, const uint8_t *buf, size_t size)
+{
+    Esp32WifiState *s = qemu_get_nic_opaque(ncs);
+    if (!Esp32_WLAN_can_receive(ncs)) {
+        return -1;
+    }
+    esp32_softap_receive(s, buf, size);
+    return size;
+}
+
+static NetClientInfo ap_net_info = {
+    .type = NET_CLIENT_DRIVER_NIC,
+    .size = sizeof(NICState),
+    .can_receive = Esp32_WLAN_can_receive,
+    .receive = esp32_softap_net_receive,
+    .cleanup = Esp32_WLAN_cleanup,
+};
+
 static NetClientInfo net_info = {
     .type = NET_CLIENT_DRIVER_NIC,
     .size = sizeof(NICState),
@@ -881,6 +900,11 @@ void Esp32_WLAN_setup_ap(DeviceState *dev,Esp32WifiState *s) {
 
     s->nic = qemu_new_nic(&net_info, &s->conf, object_get_typename(OBJECT(s)), dev->id, &dev->mem_reentrancy_guard, s);
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->macaddr);
+    if (s->ap_conf.peers.ncs[0]) {
+        qemu_macaddr_default_if_unset(&s->ap_conf.macaddr);
+        s->ap_nic = qemu_new_nic(&ap_net_info, &s->ap_conf, "esp32-softap",
+                                 dev->id, &dev->mem_reentrancy_guard, s);
+    }
 }
 
 static void send_single_frame(Esp32WifiState *s, struct mac80211_frame *frame, struct mac80211_frame *reply) {

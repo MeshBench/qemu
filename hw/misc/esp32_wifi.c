@@ -422,6 +422,7 @@ static void esp32_wifi_realize(DeviceState *dev, Error **errp)
 }
 static Property esp32_wifi_properties[] = {
     DEFINE_NIC_PROPERTIES(Esp32WifiState, conf),
+    DEFINE_PROP_NETDEV("ap-netdev", Esp32WifiState, ap_conf.peers),
     DEFINE_PROP_END_OF_LIST(),
 };
 
