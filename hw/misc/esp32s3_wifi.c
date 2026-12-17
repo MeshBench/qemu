@@ -107,7 +107,7 @@ static void set_interrupt(Esp32WifiState *s,int e) {
     qemu_set_irq(s->irq, 1);
 }
 
-void Esp32_WLAN_frame_delivered(Esp32WifiState *s){
+static void esp32s3_frame_delivered(Esp32WifiState *s){
     s->raw_interrupt |= 0x80;
     qemu_set_irq(s->irq, 1);
 }
@@ -171,7 +171,7 @@ static uint32_t esp_wifi_noise(void)
     return r;
 }
 
-void Esp32_sendFrame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {    
+static void esp32s3_send_frame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {    
     if(s->dma_inlink_address==0) return;
     uint8_t *header=malloc(sizeof(wifi_pkt_rx_ctrl_c3_t)+length);
     memset(header,0,sizeof(wifi_pkt_rx_ctrl_c3_t)+length);
@@ -256,6 +256,8 @@ static void esp32s3_wifi_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
     memset(s->mem,0,sizeof(s->mem));
+    s->send_frame = esp32s3_send_frame;
+    s->frame_delivered = esp32s3_frame_delivered;
     Esp32_WLAN_setup_ap(dev, s);
     
 }

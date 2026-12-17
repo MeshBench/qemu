@@ -20,6 +20,10 @@
 #include "hw/i2c/esp32_i2c.h"
 #include "hw/xtensa/xtensa_memory.h"
 #include "hw/misc/unimp.h"
+#include "hw/misc/esp32_wifi.h"
+#include "hw/misc/esp32_phya.h"
+#include "hw/misc/esp32_fe.h"
+#include "hw/misc/esp32_ana.h"
 #include "hw/irq.h"
 #include "hw/i2c/i2c.h"
 #include "hw/qdev-properties.h"
@@ -898,8 +902,57 @@ static void esp32_machine_init_i2c(Esp32SocState *s)
     object_property_set_int(OBJECT(tmp105), "temperature", 25 * 1000, &error_fatal);
 }
 
+/* One of the radio's blocks, at its data-bus address and at the alias on
+ * the peripheral bus the driver reaches some of them through, above the
+ * unimplemented-device placeholders already there. */
+static void esp32_wifi_map(MemoryRegion *sys_mem, DeviceState *dev, hwaddr base)
+{
+    MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
+    MemoryRegion *alias = g_new(MemoryRegion, 1);
+    memory_region_add_subregion_overlap(sys_mem, base, mr, 1);
+    memory_region_init_alias(alias, OBJECT(dev), "esp32.wifi-apb", mr, 0, memory_region_size(mr));
+    memory_region_add_subregion_overlap(sys_mem, base - DR_REG_DPORT_APB_BASE + APB_REG_BASE, alias, 1);
+}
+
+/* Wi-Fi, when the command line asks for it with -nic ...,model=esp32_wifi:
+ * the MAC, the PHY's status block, the front end and the analog block the
+ * channel is tuned through, from lcgamboa's PICSimLab fork. The MAC and the
+ * Ethernet controller share an interrupt source, so a board has one or the
+ * other. */
+static bool esp32_machine_init_wifi(Esp32SocState *ss)
+{
+    NICInfo *nd = qemu_find_nic_info(TYPE_ESP32_WIFI, false, NULL);
+    if (!nd) {
+        return false;
+    }
+    MemoryRegion *sys_mem = get_system_memory();
+    DeviceState *wifi = qdev_new(TYPE_ESP32_WIFI);
+    qdev_set_nic_properties(wifi, nd);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(wifi), &error_fatal);
+    esp32_wifi_map(sys_mem, wifi, 0x3ff73000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(wifi), 0,
+        qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_WIFI_MAC_INTR_SOURCE));
+
+    static const struct { const char *type; hwaddr base; } blocks[] = {
+        { TYPE_ESP32_PHYA, 0x3ff74000 },
+        { TYPE_ESP32_FE, 0x3ff46000 },
+        { TYPE_ESP32_ANA, 0x3ff4E000 },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(blocks); i++) {
+        DeviceState *dev = qdev_new(blocks[i].type);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        esp32_wifi_map(sys_mem, dev, blocks[i].base);
+    }
+    create_unimplemented_device("esp32.nrx", 0x3ff5C000, 0x1000);
+    create_unimplemented_device("esp32.bb", 0x3ff5D000, 0x1000);
+    return true;
+}
+
 static void esp32_machine_init_openeth(Esp32SocState *ss)
 {
+    if (esp32_machine_init_wifi(ss)) {
+        return;
+    }
     SysBusDevice *sbd;
     MemoryRegion* sys_mem = get_system_memory();
     hwaddr reg_base = DR_REG_EMAC_BASE;

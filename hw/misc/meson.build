@@ -172,6 +172,18 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files(
   'esp32c6_sha.c',
 ))
 
+# The Wi-Fi access point and packet code both Xtensa parts' MACs share, built
+# once into the one binary that carries both machines.
+system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+  'esp32_wifi.c',
+  'esp32_ana.c',
+  'esp32_fe.c',
+  'esp32_wifi_ap.c',
+  'esp32_wifi_wpa.c',
+  'esp32_wlan_packet.c',
+  'esp32_phya.c',
+))
+
 system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
   'mb_input.c',
   'esp32s3_cache.c',
@@ -184,10 +196,6 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
   'esp32s3_saradc.c',
   'esp32s3_rfstub.c',
   'esp32s3_wifi.c',
-  'esp32_wifi_ap.c',
-  'esp32_wifi_wpa.c',
-  'esp32_wlan_packet.c',
-  'esp32_phya.c',
   'esp32s3_pms.c',
   'esp_hmac.c',
   'esp32s3_hmac.c'

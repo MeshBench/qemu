@@ -119,6 +119,16 @@ void Esp32_WLAN_class_init(ObjectClass *klass)
                                    esp32_wifi_set_access_points_off);
 }
 
+void Esp32_sendFrame(Esp32WifiState *s, struct mac80211_frame *frame, int length, int signal_strength)
+{
+    s->send_frame(s, frame, length, signal_strength);
+}
+
+void Esp32_WLAN_frame_delivered(Esp32WifiState *s)
+{
+    s->frame_delivered(s);
+}
+
 static void esp32_wifi_send_deauth(Esp32WifiState *s)
 {
     struct mac80211_frame *frame = Esp32_WLAN_create_deauthentication();

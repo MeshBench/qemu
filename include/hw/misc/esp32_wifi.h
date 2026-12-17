@@ -22,6 +22,8 @@ typedef struct dma_list_item {
     uint32_t next;
 } QEMU_PACKED dma_list_item;
 
+struct mac80211_frame;
+
 typedef struct Esp32WifiState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
@@ -57,6 +59,11 @@ typedef struct Esp32WifiState {
 
     uint8_t mode;  
     bool access_points_off;
+
+    /* The part's own: how a frame reaches its receive DMA, and how a sent
+     * one is reported done. Each chip's MAC sets them when it is realized. */
+    void (*send_frame)(struct Esp32WifiState *s, struct mac80211_frame *frame, int length, int signal_strength);
+    void (*frame_delivered)(struct Esp32WifiState *s);
 
 } Esp32WifiState;
 
