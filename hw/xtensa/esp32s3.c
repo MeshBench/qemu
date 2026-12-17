@@ -1207,6 +1207,13 @@ static void esp32s3_machine_init(MachineState *machine)
     }
 
     esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.rmt", DR_REG_RMT_BASE, 0x1000);
+    /* The data bus between the ROM's data window and the instruction bus is
+     * reserved, and a read there on the chip returns rather than faulting.
+     * esptool-js reads the original ESP32's eFuse block at 0x3FF5A000 on an
+     * S3, because its S3 class inherits the ESP32 revision check: on the
+     * board that returns, here it panicked the ROM before a flasher could
+     * write anything. Unimplemented, so it reads zero and logs. */
+    create_unimplemented_device("esp32s3.reserved-dbus", 0x3FF20000, 0x40000000 - 0x3FF20000);
     esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
 
     
