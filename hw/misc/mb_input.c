@@ -243,6 +243,23 @@ static void mb_input_realize(DeviceState *dev, Error **errp)
     mb_input_connect(s);
 }
 
+/* Every button starts released. The GPIO controller clears its inputs at
+ * reset, and these lines read low while held, so without this each one came
+ * up pressed: a T-Beam's user button on GPIO 38 read as held from power-on,
+ * and its repeater took that for a long press and powered the board off.
+ * In the exit phase, after the controller's own reset has run. */
+static void mb_input_reset_exit(Object *obj, ResetType type)
+{
+    MBInputState *s = MB_INPUT(obj);
+
+    for (int i = 0; i < s->npins; i++) {
+        timer_del(s->release_timer[i]);
+        s->release_pending[i] = false;
+        s->held_until[i] = 0;
+        qemu_set_irq(s->line[i], 1);
+    }
+}
+
 static Property mb_input_props[] = {
     DEFINE_PROP_STRING("path", MBInputState, path),
     DEFINE_PROP_STRING("pins", MBInputState, pins),
@@ -255,6 +272,7 @@ static void mb_input_class_init(ObjectClass *klass, void *data)
 
     dc->realize = mb_input_realize;
     device_class_set_props(dc, mb_input_props);
+    RESETTABLE_CLASS(klass)->phases.exit = mb_input_reset_exit;
 }
 
 static const TypeInfo mb_input_info = {

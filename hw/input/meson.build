@@ -11,5 +11,5 @@ system_ss.add(when: 'CONFIG_VIRTIO_INPUT_HOST', if_true: files('virtio-input-hos
 
 system_ss.add(when: 'CONFIG_LASIPS2', if_true: files('lasips2.c'))
 
-system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('tdeck_keyboard.c'))
-system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('gt911_touch.c'))
+system_ss.add(when: 'CONFIG_MESHBENCH_BOARD', if_true: files('tdeck_keyboard.c'))
+system_ss.add(when: 'CONFIG_MESHBENCH_BOARD', if_true: files('gt911_touch.c'))

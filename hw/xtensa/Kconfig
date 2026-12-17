@@ -32,6 +32,8 @@ config XTENSA_ESP32
     select TMP105
     select LED
     select ESP_RGB
+    select SSI_SD
+    select MESHBENCH_BOARD
 
 config XTENSA_ESP32S3
     bool
@@ -45,5 +47,10 @@ config XTENSA_ESP32S3
     select DWC_SDMMC
     select TMP105
     select ESP_RGB
+    select MESHBENCH_BOARD
 
+# The parts of a board around the chip that both machines wire the same way:
+# its display, its buttons, keyboard and touch panel.
+config MESHBENCH_BOARD
+    bool
 

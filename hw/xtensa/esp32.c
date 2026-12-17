@@ -20,6 +20,8 @@
 #include "hw/i2c/esp32_i2c.h"
 #include "hw/xtensa/xtensa_memory.h"
 #include "hw/misc/unimp.h"
+#include "hw/sd/sd.h"
+#include "hw/ssi/ssi.h"
 #include "hw/misc/esp32_wifi.h"
 #include "hw/misc/esp32_phya.h"
 #include "hw/misc/esp32_fe.h"
@@ -761,6 +763,27 @@ struct Esp32MachineState {
     uint32_t radio_dio1;
     uint32_t radio_fem;
 
+    /* The board around the chip, on the S3 machine's terms and with its
+     * option names: the display, where it is wired and the socket its
+     * frames go to; the socket the buttons, keyboard and touch panel are
+     * driven through and their pins and addresses; the card's select. */
+    char *panel_path;
+    uint32_t panel_i2c;
+    uint32_t panel_addr;
+    uint32_t panel_offset;
+    uint32_t panel_cs;
+    uint32_t panel_dc;
+    uint32_t panel_w;
+    uint32_t panel_h;
+    char *input_path;
+    char *input_pins;
+    uint32_t kbd_addr;
+    uint32_t touch_addr;
+    uint32_t card_cs;
+    /* The power-management chip's I2C address on the board's first bus, or
+     * zero for none: 0x34 is the T-Beam's AXP192. */
+    uint32_t pmu_addr;
+
     Esp32SocState esp32;
     DeviceState *flash_dev;
 };
@@ -784,6 +807,94 @@ OBJECT_DECLARE_SIMPLE_TYPE(Esp32MachineState, ESP32_MACHINE)
 /* No GPIO here, rather than pin 0, which is a real pin on every one of these
  * boards and would silently wire the module to whatever drives it. */
 #define ESP32_RADIO_PIN_NONE UINT32_MAX
+
+/* The board around the chip: its display, buttons, keyboard, touch panel and
+ * card slot, wired as the S3 machine wires them (see esp32s3.c, which says
+ * why each is the way it is). The devices are the same ones. */
+static void esp32_machine_init_board(Esp32SocState *ss, Esp32MachineState *m)
+{
+    DeviceState *gpio = DEVICE(&ss->gpio);
+    unsigned n = m->panel_i2c < ESP32_I2C_COUNT ? m->panel_i2c : 0;
+    I2CBus *i2c = I2C_BUS(qdev_get_child_bus(DEVICE(&ss->i2c[n]), "i2c"));
+    unsigned spi = m->radio_spi < ESP32_SPI_COUNT ? m->radio_spi : 3;
+    BusState *spi_bus = qdev_get_child_bus(DEVICE(&ss->spi[spi]), "spi");
+    bool input = m->input_path && *m->input_path;
+
+    if (m->card_cs != ESP32_RADIO_PIN_NONE) {
+        DeviceState *slot = qdev_new("ssi-sd");
+        qdev_prop_set_uint8(slot, "cs", m->radio_cs == 0 ? 2 : 3);
+        qdev_realize_and_unref(slot, spi_bus, &error_fatal);
+        qemu_irq cs = qdev_get_gpio_in_named(slot, SSI_GPIO_CS, 0);
+        qdev_connect_gpio_out_named(gpio, ESP32_GPIO_OUT, m->card_cs, cs);
+        qemu_set_irq(cs, 1);
+        DriveInfo *card_dinfo = drive_get(IF_SD, 0, 0);
+        if (card_dinfo) {
+            DeviceState *card = qdev_new(TYPE_SD_CARD_SPI);
+            qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(card_dinfo), &error_fatal);
+            qdev_realize_and_unref(card, qdev_get_child_bus(slot, "sd-bus"), &error_fatal);
+        }
+    }
+
+    if (input && m->input_pins && *m->input_pins) {
+        DeviceState *in = qdev_new("mb-input");
+        qdev_prop_set_string(in, "path", m->input_path);
+        qdev_prop_set_string(in, "pins", m->input_pins);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(in), &error_fatal);
+        const char *p = m->input_pins;
+        for (int i = 0; *p; i++) {
+            char *end = NULL;
+            long pin = strtol(p, &end, 10);
+            if (end == p) {
+                break;
+            }
+            qdev_connect_gpio_out_named(in, "mb-input", i,
+                qdev_get_gpio_in_named(gpio, ESP32_GPIO_IN, (int)pin));
+            p = (*end == ',') ? end + 1 : end;
+        }
+    }
+    if (input && m->kbd_addr != 0) {
+        DeviceState *kbd = qdev_new("tdeck-keyboard");
+        qdev_prop_set_string(kbd, "path", m->input_path);
+        qdev_prop_set_uint8(kbd, "address", (uint8_t)m->kbd_addr);
+        qdev_realize_and_unref(kbd, BUS(i2c), &error_fatal);
+    }
+    if (input && m->touch_addr != 0) {
+        DeviceState *tp = qdev_new("gt911-touch");
+        qdev_prop_set_string(tp, "path", m->input_path);
+        qdev_prop_set_uint8(tp, "address", (uint8_t)m->touch_addr);
+        qdev_realize_and_unref(tp, BUS(i2c), &error_fatal);
+    }
+
+    if (m->pmu_addr != 0) {
+        DeviceState *pmu = qdev_new("axp192");
+        qdev_prop_set_uint8(pmu, "address", (uint8_t)m->pmu_addr);
+        qdev_realize_and_unref(pmu, BUS(i2c), &error_fatal);
+    }
+
+    if (!m->panel_path || !*m->panel_path) {
+        return;
+    }
+    if (m->panel_cs != ESP32_RADIO_PIN_NONE) {
+        DeviceState *tft = qdev_new("st7789-panel");
+        qdev_prop_set_string(tft, "path", m->panel_path);
+        qdev_prop_set_uint32(tft, "width", m->panel_w);
+        qdev_prop_set_uint32(tft, "height", m->panel_h);
+        qdev_prop_set_uint8(tft, "cs", m->radio_cs == 0 ? 1 : 0);
+        qdev_realize_and_unref(tft, spi_bus, &error_fatal);
+        qdev_connect_gpio_out_named(gpio, ESP32_GPIO_OUT, m->panel_cs,
+                                    qdev_get_gpio_in_named(tft, "st7789-cs", 0));
+        if (m->panel_dc != ESP32_RADIO_PIN_NONE) {
+            qdev_connect_gpio_out_named(gpio, ESP32_GPIO_OUT, m->panel_dc,
+                                        qdev_get_gpio_in_named(tft, "st7789-dc", 0));
+        }
+        return;
+    }
+    DeviceState *panel = qdev_new("ssd1306-panel");
+    qdev_prop_set_string(panel, "path", m->panel_path);
+    qdev_prop_set_uint32(panel, "column-offset", m->panel_offset);
+    qdev_prop_set_uint8(panel, "address", (uint8_t)m->panel_addr);
+    qdev_realize_and_unref(panel, BUS(i2c), &error_fatal);
+}
 
 static void esp32_machine_init_radio(Esp32SocState *ss, const char *bridge,
                                      unsigned spi_index, unsigned cs,
@@ -902,6 +1013,21 @@ static void esp32_machine_init_i2c(Esp32SocState *s)
     object_property_set_int(OBJECT(tmp105), "temperature", 25 * 1000, &error_fatal);
 }
 
+static uint64_t esp32_radio_quiet_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return (uint32_t)(uintptr_t)opaque;
+}
+
+static void esp32_radio_quiet_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
+{
+}
+
+static const MemoryRegionOps esp32_radio_quiet_ops = {
+    .read = esp32_radio_quiet_read,
+    .write = esp32_radio_quiet_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 /* One of the radio's blocks, at its data-bus address and at the alias on
  * the peripheral bus the driver reaches some of them through, above the
  * unimplemented-device placeholders already there. */
@@ -943,8 +1069,41 @@ static bool esp32_machine_init_wifi(Esp32SocState *ss)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         esp32_wifi_map(sys_mem, dev, blocks[i].base);
     }
-    create_unimplemented_device("esp32.nrx", 0x3ff5C000, 0x1000);
-    create_unimplemented_device("esp32.bb", 0x3ff5D000, 0x1000);
+    /* The rest of the radio, which the PHY blob only has to find answering.
+     * What each reads is lcgamboa's: all ones where the blob waits for a bit
+     * to set, zeros where it waits for one to clear. */
+    static const struct { const char *name; hwaddr base; uint32_t value; } quiet[] = {
+        { "esp32.fe2", 0x3ff45000, UINT32_MAX },
+        { "esp32.phy", 0x3ff71000, UINT32_MAX },
+        { "esp32.nrx", 0x3ff5C000, UINT32_MAX },
+        { "esp32.bb", 0x3ff5D000, UINT32_MAX },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(quiet); i++) {
+        MemoryRegion *mr = g_new(MemoryRegion, 1);
+        memory_region_init_io(mr, NULL, &esp32_radio_quiet_ops,
+                              (void *)(uintptr_t)quiet[i].value, quiet[i].name, 0x1000);
+        memory_region_add_subregion_overlap(sys_mem, quiet[i].base, mr, 1);
+        MemoryRegion *alias = g_new(MemoryRegion, 1);
+        memory_region_init_alias(alias, NULL, quiet[i].name, mr, 0, 0x1000);
+        memory_region_add_subregion_overlap(sys_mem,
+            quiet[i].base - DR_REG_DPORT_APB_BASE + APB_REG_BASE, alias, 1);
+    }
+    /* And under everything, the rest of the peripheral window reading zero
+     * rather than faulting: the PHY blob walks blocks of the radio nobody has
+     * documented (the Bluetooth baseband's interframe spacing, for one, at
+     * 0x3ff5103c) to set them for Wi-Fi, and an access that faults there is a
+     * panic in the middle of starting Wi-Fi. Lowest priority, so every
+     * modelled device and placeholder above it is untouched. */
+    static const struct { const char *name; hwaddr base; } window[] = {
+        { "esp32.radio-rest", 0x3ff40000 },
+        { "esp32.radio-rest-apb", 0x60000000 },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(window); i++) {
+        MemoryRegion *mr = g_new(MemoryRegion, 1);
+        memory_region_init_io(mr, NULL, &esp32_radio_quiet_ops, (void *)(uintptr_t)0,
+                              window[i].name, 0x40000);
+        memory_region_add_subregion_overlap(sys_mem, window[i].base, mr, -2000);
+    }
     return true;
 }
 
@@ -1027,6 +1186,7 @@ static void esp32_machine_init(MachineState *machine)
                                      mach->radio_busy, mach->radio_dio1,
                                      mach->radio_fem);
         }
+        esp32_machine_init_board(ss, mach);
     }
 
     if (machine->ram_size > 0) {
@@ -1152,6 +1312,88 @@ static void esp32_set_radio_bridge(Object *obj, const char *value, Error **errp)
     ms->radio_bridge = g_strdup(value);
 }
 
+static char *esp32_get_panel_path(Object *obj, Error **errp)
+{
+    return g_strdup(ESP32_MACHINE(obj)->panel_path);
+}
+
+static void esp32_set_panel_path(Object *obj, const char *value, Error **errp)
+{
+    Esp32MachineState *ms = ESP32_MACHINE(obj);
+    g_free(ms->panel_path);
+    ms->panel_path = g_strdup(value);
+}
+
+static char *esp32_get_input_path(Object *obj, Error **errp)
+{
+    return g_strdup(ESP32_MACHINE(obj)->input_path);
+}
+
+static void esp32_set_input_path(Object *obj, const char *value, Error **errp)
+{
+    Esp32MachineState *ms = ESP32_MACHINE(obj);
+    g_free(ms->input_path);
+    ms->input_path = g_strdup(value);
+}
+
+static char *esp32_get_input_pins(Object *obj, Error **errp)
+{
+    return g_strdup(ESP32_MACHINE(obj)->input_pins);
+}
+
+static void esp32_set_input_pins(Object *obj, const char *value, Error **errp)
+{
+    Esp32MachineState *ms = ESP32_MACHINE(obj);
+    g_free(ms->input_pins);
+    ms->input_pins = g_strdup(value);
+}
+
+/* The board's options, named and described as the S3 machine's are. */
+static void esp32_machine_board_props(Object *obj, Esp32MachineState *ms)
+{
+    static const struct {
+        const char *name;
+        size_t off;
+        uint32_t init;
+        const char *what;
+    } u32[] = {
+        { "panel-i2c", offsetof(Esp32MachineState, panel_i2c), 0,
+          "which I2C controller the display is on (default 0)" },
+        { "panel-addr", offsetof(Esp32MachineState, panel_addr), 0x3C,
+          "the display's I2C address (default 0x3C)" },
+        { "panel-offset", offsetof(Esp32MachineState, panel_offset), 0,
+          "the first column the controller shows" },
+        { "panel-cs", offsetof(Esp32MachineState, panel_cs), ESP32_RADIO_PIN_NONE,
+          "GPIO selecting an SPI colour panel on the radio's bus (default none: I2C)" },
+        { "panel-dc", offsetof(Esp32MachineState, panel_dc), ESP32_RADIO_PIN_NONE,
+          "GPIO the SPI panel reads as data/command" },
+        { "panel-w", offsetof(Esp32MachineState, panel_w), 0, "SPI panel width" },
+        { "panel-h", offsetof(Esp32MachineState, panel_h), 0, "SPI panel height" },
+        { "kbd-addr", offsetof(Esp32MachineState, kbd_addr), 0,
+          "the keyboard's I2C address (default none)" },
+        { "touch-addr", offsetof(Esp32MachineState, touch_addr), 0,
+          "the touch panel's I2C address (default none)" },
+        { "card-cs", offsetof(Esp32MachineState, card_cs), ESP32_RADIO_PIN_NONE,
+          "GPIO selecting the card on the radio's SPI bus (default none)" },
+        { "pmu-addr", offsetof(Esp32MachineState, pmu_addr), 0,
+          "the AXP192 power-management chip's I2C address (default none; 0x34 on a T-Beam)" },
+    };
+    for (size_t i = 0; i < ARRAY_SIZE(u32); i++) {
+        uint32_t *v = (uint32_t *)((char *)ms + u32[i].off);
+        *v = u32[i].init;
+        object_property_add_uint32_ptr(obj, u32[i].name, v, OBJ_PROP_FLAG_READWRITE);
+        object_property_set_description(obj, u32[i].name, u32[i].what);
+    }
+    object_property_add_str(obj, "panel-path", esp32_get_panel_path, esp32_set_panel_path);
+    object_property_set_description(obj, "panel-path",
+        "socket the display's frames are sent to (default none: no display)");
+    object_property_add_str(obj, "input-path", esp32_get_input_path, esp32_set_input_path);
+    object_property_set_description(obj, "input-path",
+        "socket the buttons, keyboard and touch panel are driven through");
+    object_property_add_str(obj, "input-pins", esp32_get_input_pins, esp32_set_input_pins);
+    object_property_set_description(obj, "input-pins", "button pins");
+}
+
 static void esp32_machine_instance_init(Object *obj)
 {
     Esp32MachineState *ms = ESP32_MACHINE(obj);
@@ -1195,6 +1437,7 @@ static void esp32_machine_instance_init(Object *obj)
     object_property_set_description(obj, "radio-fem",
         "GPIO the firmware drives as the front-end module's transmit enable "
         "(default none; 13 is TXEN on a Generic E22)");
+    esp32_machine_board_props(obj, ms);
 }
 
 static const TypeInfo esp32_info = {
