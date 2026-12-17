@@ -56,6 +56,7 @@
 
 #include "hw/nvram/esp32s3_efuse.h"
 #include "hw/misc/esp32s3_wifi.h"
+#include "hw/misc/esp32_vhci.h"
 #include "hw/misc/esp32_phya.h"
 #include "hw/xtensa/esp32s3_clk.h"
 #include "hw/dma/esp32s3_gdma.h"
@@ -1507,6 +1508,8 @@ static void esp32s3_machine_class_init(ObjectClass *oc, void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
     mc->desc = "Espressif ESP32S3 machine";
+    /* The Bluetooth controller is played at HCI, by -device esp32-vhci. */
+    machine_class_allow_dynamic_sysbus_dev(mc, TYPE_ESP32_VHCI);
     mc->init = esp32s3_machine_init;
     mc->max_cpus = 2;
     mc->default_cpus = 2;

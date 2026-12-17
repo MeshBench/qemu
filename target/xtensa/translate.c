@@ -31,6 +31,7 @@
 #include "qemu/osdep.h"
 
 #include "cpu.h"
+#include "hw/misc/esp32_vhci.h"
 #include "exec/exec-all.h"
 #include "tcg/tcg-op.h"
 #include "qemu/log.h"
@@ -1153,6 +1154,37 @@ static void xtensa_tr_insn_start(DisasContextBase *dcbase, CPUState *cpu)
     tcg_gen_insn_start(dcbase->pc_next);
 }
 
+#define XTENSA_REDIRECT_MAX 32
+static struct {
+    uint32_t from, to;
+} xtensa_redirects[XTENSA_REDIRECT_MAX];
+static int xtensa_redirect_count;
+
+void xtensa_redirect(uint32_t from, uint32_t to)
+{
+    if (xtensa_redirect_count < XTENSA_REDIRECT_MAX) {
+        xtensa_redirects[xtensa_redirect_count].from = from;
+        xtensa_redirects[xtensa_redirect_count].to = to;
+        xtensa_redirect_count++;
+    }
+}
+
+/* A redirected address is left at once for its replacement, which then runs
+ * as though it had been called: nothing at the address has run, so the
+ * caller's window and return address are as the call left them. */
+static bool xtensa_tr_redirect(DisasContext *dc)
+{
+    for (int i = 0; i < xtensa_redirect_count; i++) {
+        if (xtensa_redirects[i].from == dc->base.pc_next) {
+            dc->pc = dc->base.pc_next;
+            dc->base.pc_next += 3;
+            gen_jumpi(dc, xtensa_redirects[i].to, -1);
+            return true;
+        }
+    }
+    return false;
+}
+
 static void xtensa_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -1181,6 +1213,9 @@ static void xtensa_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         gen_set_label(label);
     }
 
+    if (xtensa_redirect_count && xtensa_tr_redirect(dc)) {
+        return;
+    }
     disas_xtensa_insn(env, dc);
 
     if (dc->icount) {
