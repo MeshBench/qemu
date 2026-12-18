@@ -48,6 +48,7 @@
 
 /* The line the SYSTEM block holds the second core with. */
 #define ESP32S3_CLOCK_CORE1_STALL_GPIO "core1-stall"
+#define ESP32S3_CLOCK_CORE1_RESET_GPIO "core1-reset"
 
 typedef struct ESP32S3ClockState {
     SysBusDevice parent_obj;
@@ -72,6 +73,8 @@ typedef struct ESP32S3ClockState {
      */
     uint32_t core1_control0;
     qemu_irq core1_stall;
+    /* Raised while the RESETING bit holds the core in reset. */
+    qemu_irq core1_reset;
     
     uint32_t sys_ext_dev_enc_dec_ctrl;
 

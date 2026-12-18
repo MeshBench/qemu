@@ -206,7 +206,7 @@ static void esp32s3_dig_reset(void *opaque, int n, int level)
 {
     Esp32s3SocState *s = ESP32S3_SOC(opaque);
     if (level) {
-        s->requested_reset = ESP32S3_SOC_RESET_DIG;
+        s->requested_reset |= ESP32S3_SOC_RESET_DIG;
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
     }
 }
@@ -215,7 +215,13 @@ static void esp32s3_cpu_reset(void* opaque, int n, int level)
 {
     Esp32s3SocState *s = ESP32S3_SOC(opaque);
     if (level) {
-        s->requested_reset = (n == 0) ? ESP32S3_SOC_RESET_PROCPU : ESP32S3_SOC_RESET_APPCPU;
+        /*
+         * Added to, not replaced: a restart resets both cores with one write,
+         * and both requests land before the reset runs. Replacing kept only
+         * core 0's, which left core 1 parked in the old application - and the
+         * new one waits for ever for core 1 to say it is up.
+         */
+        s->requested_reset |= (n == 0) ? ESP32S3_SOC_RESET_PROCPU : ESP32S3_SOC_RESET_APPCPU;
         /* Use different cause for APP CPU so that its reset doesn't cause QEMU to exit,
          * when -no-reboot option is given.
          */
@@ -246,6 +252,14 @@ static void esp32s3_apply_cp_at_reset(Esp32s3SocState *s, int core)
     }
 }
 
+static void esp32s3_reset_core(Esp32s3SocState *s, int core)
+{
+    xtensa_select_static_vectors(&s->cpu[core].env, s->rtc_cntl.stat_vector_sel[core]);
+    remove_cpu_watchpoints(&s->cpu[core]);
+    cpu_reset(CPU(&s->cpu[core]));
+    esp32s3_apply_cp_at_reset(s, core);
+}
+
 static void esp32s3_soc_reset(DeviceState *dev)
 {
     Esp32s3SocState *s = ESP32S3_SOC(dev);
@@ -259,16 +273,10 @@ static void esp32s3_soc_reset(DeviceState *dev)
         }
     }
     if (s->requested_reset & ESP32S3_SOC_RESET_PROCPU) {
-        xtensa_select_static_vectors(&s->cpu[0].env, s->rtc_cntl.stat_vector_sel[0]);
-        remove_cpu_watchpoints(&s->cpu[0]);
-        cpu_reset(CPU(&s->cpu[0]));
-        esp32s3_apply_cp_at_reset(s, 0);
+        esp32s3_reset_core(s, 0);
     }
     if (s->requested_reset & ESP32S3_SOC_RESET_APPCPU && (ESP32S3_CPU_COUNT > 1)) {
-        xtensa_select_static_vectors(&s->cpu[1].env, s->rtc_cntl.stat_vector_sel[1]);
-        remove_cpu_watchpoints(&s->cpu[1]);
-        cpu_reset(CPU(&s->cpu[1]));
-        esp32s3_apply_cp_at_reset(s, 1);
+        esp32s3_reset_core(s, 1);
     }
     s->requested_reset = 0;
 }
@@ -303,6 +311,26 @@ static void esp32s3_core1_hold(void* opaque, int n, int level)
     s->core1_held = level != 0;
     if (s->core1_held != s->cpu[1].env.runstall) {
         xtensa_runstall(&s->cpu[1].env, s->core1_held);
+    }
+}
+
+/*
+ * The SYSTEM block's RESETING bit holds core 1 in reset, so a core it lets go
+ * starts from its reset vector, not from wherever it was.
+ *
+ * Holding it as a stall alone broke a restart begun on core 1, which is where
+ * an Arduino sketch's loop runs: the firmware resets core 0 first, the machine
+ * reset that follows puts core 1 back on hold before it can reset itself, and
+ * the new application then released it into the old application's code
+ * instead of the ROM. It never reported itself up, and core 0 waited for it
+ * for ever, just after the bootloader's last line.
+ */
+static void esp32s3_core1_reset(void* opaque, int n, int level)
+{
+    Esp32s3SocState *s = ESP32S3_SOC(opaque);
+
+    if (level && ESP32S3_CPU_COUNT > 1) {
+        esp32s3_reset_core(s, 1);
     }
 }
 
@@ -795,6 +823,8 @@ static void esp32s3_soc_init(Object *obj)
     qdev_init_gpio_in_named(DEVICE(s), esp32s3_cpu_stall,  ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
     qdev_init_gpio_in_named(DEVICE(s), esp32s3_core1_hold,
                             ESP32S3_CLOCK_CORE1_STALL_GPIO, 1);
+    qdev_init_gpio_in_named(DEVICE(s), esp32s3_core1_reset,
+                            ESP32S3_CLOCK_CORE1_RESET_GPIO, 1);
     qdev_init_gpio_in_named(DEVICE(s), esp32s3_clk_update, ESP32S3_RTC_CLK_UPDATE_GPIO, 1);
 
     object_initialize_child(obj, "twai", &s->twai, TYPE_ESP32S3_TWAI);
@@ -1023,6 +1053,10 @@ static void esp32s3_machine_init(MachineState *machine)
                                     ESP32S3_CLOCK_CORE1_STALL_GPIO, 0,
                                     qdev_get_gpio_in_named(DEVICE(ss),
                                         ESP32S3_CLOCK_CORE1_STALL_GPIO, 0));
+        qdev_connect_gpio_out_named(DEVICE(&ss->clock),
+                                    ESP32S3_CLOCK_CORE1_RESET_GPIO, 0,
+                                    qdev_get_gpio_in_named(DEVICE(ss),
+                                        ESP32S3_CLOCK_CORE1_RESET_GPIO, 0));
         sysbus_realize(SYS_BUS_DEVICE(&ss->clock), &error_fatal);
         MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->clock), 0);
         memory_region_add_subregion_overlap(sys_mem, DR_REG_SYSTEM_BASE, mr, 0);

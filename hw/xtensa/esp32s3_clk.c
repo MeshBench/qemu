@@ -66,6 +66,10 @@ static void esp32s3_clock_set_core1_control(ESP32S3ClockState *s, uint32_t value
                       !(value & R_SYSTEM_CORE_1_CONTROL_0_REG_CONTROL_CORE_1_CLKGATE_EN_MASK) ||
                       (value & R_SYSTEM_CORE_1_CONTROL_0_REG_CONTROL_CORE_1_RUNSTALL_MASK);
     qemu_set_irq(s->core1_stall, held);
+    /* After the stall, so the core is already held when it is reset and starts
+     * from its reset vector only once the firmware lets it go. */
+    qemu_set_irq(s->core1_reset,
+                 value & R_SYSTEM_CORE_1_CONTROL_0_REG_CONTROL_CORE_1_RESETING_MASK);
 }
 
 static uint64_t esp32s3_clock_read(void *opaque, hwaddr addr, unsigned int size)
@@ -193,6 +197,8 @@ static void esp32s3_clock_init(Object *obj)
      * what the part does. */
     qdev_init_gpio_out_named(DEVICE(obj), &s->core1_stall,
                              ESP32S3_CLOCK_CORE1_STALL_GPIO, 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->core1_reset,
+                             ESP32S3_CLOCK_CORE1_RESET_GPIO, 1);
 
     /* Initialize the output IRQ lines used to manually trigger interrupts */
     for (uint64_t i = 0; i < ESP32S3_SYSTEM_CPU_INTR_COUNT; i++) {
