@@ -110,7 +110,7 @@ static void esp32_dig_reset(void *opaque, int n, int level)
     Esp32SocState *s = ESP32_SOC(opaque);
     if (level) {
         esp32_dport_clear_ill_trap_state(&s->dport);
-        s->requested_reset = ESP32_SOC_RESET_DIG;
+        s->requested_reset |= ESP32_SOC_RESET_DIG;
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
     }
 }
@@ -119,7 +119,7 @@ static void esp32_cpu_reset(void* opaque, int n, int level)
 {
     Esp32SocState *s = ESP32_SOC(opaque);
     if (level) {
-        s->requested_reset = (n == 0) ? ESP32_SOC_RESET_PROCPU : ESP32_SOC_RESET_APPCPU;
+        s->requested_reset |= (n == 0) ? ESP32_SOC_RESET_PROCPU : ESP32_SOC_RESET_APPCPU;
         /* Use different cause for APP CPU so that its reset doesn't cause QEMU to exit,
          * when -no-reboot option is given.
          */
@@ -133,7 +133,7 @@ static void esp32_timg_cpu_reset(void* opaque, int n, int level)
 {
     Esp32SocState *s = ESP32_SOC(opaque);
     if (level) {
-        s->requested_reset = (n == 0) ? ESP32_SOC_RESET_PROCPU : ESP32_SOC_RESET_APPCPU;
+        s->requested_reset |= (n == 0) ? ESP32_SOC_RESET_PROCPU : ESP32_SOC_RESET_APPCPU;
         /* Use different cause for APP CPU so that its reset doesn't cause QEMU to exit,
          * when -no-reboot option is given.
          */
@@ -148,7 +148,7 @@ static void esp32_timg_sys_reset(void* opaque, int n, int level)
     Esp32SocState *s = ESP32_SOC(opaque);
     if (level) {
         esp32_dport_clear_ill_trap_state(&s->dport);
-        s->requested_reset = ESP32_SOC_RESET_DIG;
+        s->requested_reset |= ESP32_SOC_RESET_DIG;
         for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
             s->rtc_cntl.reset_cause[i] = ESP32_TG0WDT_SYS_RESET + n;
         }
