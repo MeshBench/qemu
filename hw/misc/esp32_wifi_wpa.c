@@ -12,7 +12,8 @@
  * The passphrase is the one thing the access point has to be told, because
  * the station proves it knows it and nothing the station sends gives it
  * away. It is the psk property; failing that, the candidates in psk-file -
- * the strings in the board's own image, in order - are tried against the
+ * the strings in the board's own image or its live flash, in order, read
+ * again at every join - are tried against the
  * station's proof, nearest the network's name first, since a build's name
  * and password are two literals side by side.
  *
@@ -262,14 +263,28 @@ static bool find_pmk(const char *ssid, const uint8_t snonce[NONCE_LEN],
 {
     if (wpa.pmk_set && !strcmp(wpa.pmk_for, ssid)) {
         derive_ptk(wpa.pmk, snonce, wpa.ptk);
-        return eapol_mic_ok(wpa.ptk, m2, len);
+        if (eapol_mic_ok(wpa.ptk, m2, len)) {
+            return true;
+        }
+        /* The password was changed from the console: look for it again. */
+        wpa.pmk_set = false;
     }
     g_autofree char *text = NULL;
+    gsize size = 0;
     g_auto(GStrv) lines = NULL;
     if (wpa.psk[0]) {
         lines = g_new0(char *, 2);
         lines[0] = g_strdup(wpa.psk);
-    } else if (wpa.psk_file && g_file_get_contents(wpa.psk_file, &text, NULL, NULL)) {
+    } else if (wpa.psk_file && g_file_get_contents(wpa.psk_file, &text, &size, NULL)) {
+        /* A list of words, or the board's own flash: read again at every
+         * join, so a network and password set from the board's console are
+         * found as soon as it has written them. Every run of printable
+         * characters is a candidate. */
+        for (gsize i = 0; i < size; i++) {
+            if (text[i] < 0x20 || text[i] >= 0x7f) {
+                text[i] = '\n';
+            }
+        }
         lines = g_strsplit(text, "\n", -1);
     } else {
         return false;
