@@ -231,19 +231,18 @@ static void esp32s3_cpu_reset(void* opaque, int n, int level)
 }
 
 /*
- * Bring the coprocessors up enabled, when asked, which the part does not.
+ * Bring the coprocessors up enabled, as the part does.
  *
- * CPENABLE resets to zero on this architecture and the firmware decides which
- * tasks may use the floating point unit. That is faithful, and it is also a
- * dead end for one firmware here: its exception handler saves floating point
- * state, so it reads FCR with the unit still disabled, takes a
- * CoprocessorDisabled trap inside an exception vector - which is fatal - and
- * loops there for ever. Nothing behind that point can be seen at all.
+ * Espressif documents no reset value for CPENABLE, and a bare Xtensa model
+ * leaves it at zero. The chip evidently does not: esp-hal's interrupt entry
+ * saves the floating point registers on every interrupt and nothing in the
+ * ROM, the bootloader or the runtime ever writes CPENABLE, so on a part that
+ * came up with it clear every esp-hal firmware would double-fault at its first
+ * interrupt. They run on real boards, so the unit is on at reset.
  *
- * Off by default and named for what it is. Turning it on makes the machine
- * lie about a register in a way silicon does not, and the only reason it
- * exists is that with it on, that firmware stops looping and reaches its own
- * panic handler, which is a fault worth being able to look at.
+ * ESP-IDF sets CPENABLE itself when it starts a task and enables the unit
+ * lazily, so it behaves the same either way. cp-at-reset=off keeps the old
+ * behaviour for anyone who wants to see a firmware that relies on it fail.
  */
 static void esp32s3_apply_cp_at_reset(Esp32s3SocState *s, int core)
 {
@@ -1643,14 +1642,12 @@ static void esp32s3_machine_instance_init(Object *obj)
     ms->panel_h = 240;
     ms->radio_fem = ESP32S3_RADIO_PIN_NONE;
     ms->psram_octal = false;
-    ms->cp_at_reset = false;
+    ms->cp_at_reset = true;
     object_property_add_bool(obj, "cp-at-reset",
                              esp32s3_get_cp_at_reset, esp32s3_set_cp_at_reset);
     object_property_set_description(obj, "cp-at-reset",
-        "bring the coprocessors up enabled, which the part does not: a "
-        "debugging aid for firmware whose exception handler saves floating "
-        "point state before anything has enabled the FPU, where the trap that "
-        "causes is fatal and hides everything behind it");
+        "bring the coprocessors up enabled, as the part does (default on); "
+        "off leaves CPENABLE clear, which esp-hal firmware cannot survive");
     object_property_add_bool(obj, "psram-octal",
                              esp32s3_get_psram_octal, esp32s3_set_psram_octal);
     object_property_set_description(obj, "psram-octal",
