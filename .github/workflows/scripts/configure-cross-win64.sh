@@ -42,6 +42,8 @@ echo DBG
     --with-pkgversion="${VERSION}" \
     --with-suffix="" \
     --without-default-features \
+    $( # Windows' hypervisor for MeshBench's Linux VM, which no default turns on
+       [ "$TARGET" = x86_64-softmmu ] && echo --enable-whpx ) \
 || { cat meson-logs/meson-log.txt && false; }
 
 # The esp32 machine references an RSA device gated on gcrypt, so a build
