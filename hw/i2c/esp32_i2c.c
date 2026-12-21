@@ -37,6 +37,12 @@ static void esp32_i2c_reset_hold(Object *obj, ResetType type)
 static uint32_t esp32_i2c_get_status_reg(Esp32I2CState* s)
 {
     uint32_t res = 0;
+    /* RESP_REC is the acknowledge the part last saw, set while the bus is
+     * acknowledging. esp-hal reads it after every transfer and fails a
+     * finished one that has it clear, so a model that left it at zero turned
+     * every write the panel took into a reported NACK. */
+    res = FIELD_DP32(res, I2C_STATUS, RESP_REC,
+                     !FIELD_EX32(s->int_raw_reg, I2C_INT_RAW, ACK_ERR));
     res = FIELD_DP32(res, I2C_STATUS, BUS_BUSY, s->trans_ongoing);
     res = FIELD_DP32(res, I2C_STATUS, RXFIFO_CNT, fifo8_num_used(&s->rx_fifo));
     res = FIELD_DP32(res, I2C_STATUS, TXFIFO_CNT, fifo8_num_used(&s->tx_fifo));
