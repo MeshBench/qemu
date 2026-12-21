@@ -88,7 +88,11 @@ jobs:
           # publishing a file nothing downloads. Adding a platform means adding
           # it here, not only below.
           - aarch64-apple-darwin
-        target: [xtensa-softmmu, riscv32-softmmu]
+        # x86_64 is MeshBench's Linux VM: where a program built for a Linux
+        # board runs on Windows and macOS. A small q35 guest with a kernel and
+        # an initramfs, reached over virtio-serial rather than a network, so
+        # the Windows build needs no slirp for it.
+        target: [xtensa-softmmu, riscv32-softmmu, x86_64-softmmu]
 
         include:
           - platform: x86_64-linux-gnu
@@ -275,7 +279,12 @@ jobs:
               install/qemu/bin/qemu-system-* --version | head -1
               ;;
           esac
-          find $PWD/install/qemu/share/qemu/ -maxdepth 1 -mindepth 1 -not -name 'esp*.bin' -exec rm -rfv {} \;
+          # The ESP32 ROMs, and for the x86_64 VM the BIOS and the option ROM
+          # that loads a kernel handed to -kernel: everything else in share/
+          # is for machines MeshBench never asks for.
+          find $PWD/install/qemu/share/qemu/ -maxdepth 1 -mindepth 1 -not -name 'esp*.bin' \
+            -not -name 'bios-256k.bin' -not -name 'linuxboot_dma.bin' -not -name 'kvmvapic.bin' \
+            -exec rm -rfv {} \;
           export DIST_DIR=${PWD}/dist
           mkdir -p ${DIST_DIR}
           cd $PWD/install
@@ -400,7 +409,9 @@ jobs:
           missing=""
           for want in '*xtensa*x86_64-linux-gnu.tar.xz' \
                       '*xtensa*x86_64-w64-mingw32.tar.xz' \
-                      '*xtensa*aarch64-apple-darwin.tar.xz'; do
+                      '*xtensa*aarch64-apple-darwin.tar.xz' \
+                      '*x86_64-softmmu*x86_64-w64-mingw32.tar.xz' \
+                      '*x86_64-softmmu*aarch64-apple-darwin.tar.xz'; do
             find upload -name "$want" | grep -q . || missing="$missing $want"
           done
           if [ -n "$missing" ]; then
