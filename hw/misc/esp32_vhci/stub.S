@@ -92,7 +92,7 @@ vhci_controller_enable:
         movi    a10, vhci_pump
         l32r    a11, .Lname
         movi    a13, 0
-        movi    a15, 0
+        addi    a15, a1, 4              /* the new task's handle, which some ports write unasked */
         callx8  a8
 2:      movi    a2, 0
         retw

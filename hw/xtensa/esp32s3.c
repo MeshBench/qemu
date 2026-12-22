@@ -233,19 +233,12 @@ static void esp32s3_cpu_reset(void* opaque, int n, int level)
 }
 
 /*
- * Bring the coprocessors up enabled, when asked, which the part does not.
+ * Bring the coprocessors up enabled, when asked.
  *
- * CPENABLE resets to zero on this architecture and the firmware decides which
- * tasks may use the floating point unit. That is faithful, and it is also a
- * dead end for one firmware here: its exception handler saves floating point
- * state, so it reads FCR with the unit still disabled, takes a
- * CoprocessorDisabled trap inside an exception vector - which is fatal - and
- * loops there for ever. Nothing behind that point can be seen at all.
- *
- * Off by default and named for what it is. Turning it on makes the machine
- * lie about a register in a way silicon does not, and the only reason it
- * exists is that with it on, that firmware stops looping and reaches its own
- * panic handler, which is a fault worth being able to look at.
+ * CPENABLE has no documented reset value on this part. The architecture's is
+ * zero, and firmware that runs on real boards uses the floating point unit
+ * before it enables it: Arduino's builds in a constructor, Zephyr's in their
+ * main thread, esp-hal's in the interrupt entry, where the trap is fatal.
  */
 static void esp32s3_apply_cp_at_reset(Esp32s3SocState *s, int core)
 {
@@ -433,7 +426,7 @@ struct Esp32s3MachineState {
     DeviceState *flash_dev;
 
     bool psram_octal;
-    /* Whether the coprocessors come up enabled. Off, as the part is. */
+    /* Whether the coprocessors come up enabled. */
     bool cp_at_reset;
     char *radio_bridge;
     uint32_t radio_spi;
@@ -1658,10 +1651,7 @@ static void esp32s3_machine_instance_init(Object *obj)
     object_property_add_bool(obj, "cp-at-reset",
                              esp32s3_get_cp_at_reset, esp32s3_set_cp_at_reset);
     object_property_set_description(obj, "cp-at-reset",
-        "bring the coprocessors up enabled, which the part does not: a "
-        "debugging aid for firmware whose exception handler saves floating "
-        "point state before anything has enabled the FPU, where the trap that "
-        "causes is fatal and hides everything behind it");
+        "start the cores with their coprocessors on (default off)");
     object_property_add_bool(obj, "psram-octal",
                              esp32s3_get_psram_octal, esp32s3_set_psram_octal);
     object_property_set_description(obj, "psram-octal",

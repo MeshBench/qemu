@@ -156,6 +156,22 @@ static void esp32_timg_sys_reset(void* opaque, int n, int level)
     }
 }
 
+/*
+ * CPENABLE has no documented reset value on this part. The architecture's is
+ * zero, and firmware that runs on real boards uses the floating point unit
+ * before it enables it: Zephyr's builds do, in their main thread. So a board
+ * can ask for the unit on, as the S3 machine's can.
+ */
+static void esp32_reset_core(Esp32SocState *s, int core)
+{
+    xtensa_select_static_vectors(&s->cpu[core].env, s->rtc_cntl.stat_vector_sel[core]);
+    remove_cpu_watchpoints(&s->cpu[core]);
+    cpu_reset(CPU(&s->cpu[core]));
+    if (s->cp_at_reset) {
+        s->cpu[core].env.sregs[CPENABLE] = 0xff;
+    }
+}
+
 static void esp32_soc_reset(DeviceState *dev)
 {
     Esp32SocState *s = ESP32_SOC(dev);
@@ -202,14 +218,10 @@ static void esp32_soc_reset(DeviceState *dev)
         device_cold_reset(DEVICE(&s->rgb));
     }
     if (s->requested_reset & ESP32_SOC_RESET_PROCPU) {
-        xtensa_select_static_vectors(&s->cpu[0].env, s->rtc_cntl.stat_vector_sel[0]);
-        remove_cpu_watchpoints(&s->cpu[0]);
-        cpu_reset(CPU(&s->cpu[0]));
+        esp32_reset_core(s, 0);
     }
     if (s->requested_reset & ESP32_SOC_RESET_APPCPU) {
-        xtensa_select_static_vectors(&s->cpu[1].env, s->rtc_cntl.stat_vector_sel[1]);
-        remove_cpu_watchpoints(&s->cpu[1]);
-        cpu_reset(CPU(&s->cpu[1]));
+        esp32_reset_core(s, 1);
     }
     s->requested_reset = 0;
 }
@@ -785,6 +797,8 @@ struct Esp32MachineState {
     /* The power-management chip's I2C address on the board's first bus, or
      * zero for none: 0x34 is the T-Beam's AXP192. */
     uint32_t pmu_addr;
+    uint32_t pmu_chip;
+    bool cp_at_reset;
 
     Esp32SocState esp32;
     DeviceState *flash_dev;
@@ -868,7 +882,7 @@ static void esp32_machine_init_board(Esp32SocState *ss, Esp32MachineState *m)
     }
 
     if (m->pmu_addr != 0) {
-        DeviceState *pmu = qdev_new("axp192");
+        DeviceState *pmu = qdev_new(m->pmu_chip == 2101 ? "axp2101" : "axp192");
         qdev_prop_set_uint8(pmu, "address", (uint8_t)m->pmu_addr);
         qdev_realize_and_unref(pmu, BUS(i2c), &error_fatal);
     }
@@ -1182,6 +1196,15 @@ static void esp32_machine_init(MachineState *machine)
 
     {
         Esp32MachineState *mach = ESP32_MACHINE(OBJECT(machine));
+        /* Either general-purpose controller reaches the board's bus. Its pins
+         * are one set of copper, and the GPIO matrix routes whichever
+         * controller the firmware picked onto them: on one T-Beam, MeshCore
+         * uses SPI2 and Zephyr SPI3. SPI0 and SPI1 are the flash's. */
+        if (mach->radio_spi == 2) {
+            ss->spi[3].spi = ss->spi[2].spi;
+        } else if (mach->radio_spi == 3) {
+            ss->spi[2].spi = ss->spi[3].spi;
+        }
         if (mach->radio_bridge) {
             esp32_machine_init_radio(ss, mach->radio_bridge, mach->radio_spi,
                                      mach->radio_cs, mach->radio_nss,
@@ -1204,7 +1227,8 @@ static void esp32_machine_init(MachineState *machine)
     /* Need MMU initialized prior to ELF loading,
      * so that ELF gets loaded into virtual addresses
      */
-    cpu_reset(CPU(&ss->cpu[0]));
+    ss->cp_at_reset = ms->cp_at_reset;
+    esp32_reset_core(ss, 0);
 
     const char *load_elf_filename = NULL;
     if (machine->firmware) {
@@ -1352,6 +1376,16 @@ static void esp32_set_input_pins(Object *obj, const char *value, Error **errp)
     ms->input_pins = g_strdup(value);
 }
 
+static bool esp32_get_cp_at_reset(Object *obj, Error **errp)
+{
+    return ESP32_MACHINE(obj)->cp_at_reset;
+}
+
+static void esp32_set_cp_at_reset(Object *obj, bool value, Error **errp)
+{
+    ESP32_MACHINE(obj)->cp_at_reset = value;
+}
+
 /* The board's options, named and described as the S3 machine's are. */
 static void esp32_machine_board_props(Object *obj, Esp32MachineState *ms)
 {
@@ -1380,7 +1414,9 @@ static void esp32_machine_board_props(Object *obj, Esp32MachineState *ms)
         { "card-cs", offsetof(Esp32MachineState, card_cs), ESP32_RADIO_PIN_NONE,
           "GPIO selecting the card on the radio's SPI bus (default none)" },
         { "pmu-addr", offsetof(Esp32MachineState, pmu_addr), 0,
-          "the AXP192 power-management chip's I2C address (default none; 0x34 on a T-Beam)" },
+          "the power-management chip's I2C address (default none; 0x34 on a T-Beam)" },
+        { "pmu-chip", offsetof(Esp32MachineState, pmu_chip), 192,
+          "which one it is: 192 for an AXP192, 2101 for an AXP2101 (default 192)" },
     };
     for (size_t i = 0; i < ARRAY_SIZE(u32); i++) {
         uint32_t *v = (uint32_t *)((char *)ms + u32[i].off);
@@ -1396,6 +1432,9 @@ static void esp32_machine_board_props(Object *obj, Esp32MachineState *ms)
         "socket the buttons, keyboard and touch panel are driven through");
     object_property_add_str(obj, "input-pins", esp32_get_input_pins, esp32_set_input_pins);
     object_property_set_description(obj, "input-pins", "button pins");
+    object_property_add_bool(obj, "cp-at-reset", esp32_get_cp_at_reset, esp32_set_cp_at_reset);
+    object_property_set_description(obj, "cp-at-reset",
+        "start the cores with their coprocessors on (default off)");
 }
 
 static void esp32_machine_instance_init(Object *obj)

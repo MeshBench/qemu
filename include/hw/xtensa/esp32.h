@@ -60,4 +60,6 @@ typedef struct Esp32SocState {
     MemoryRegion cpu_specific_mem[ESP32_CPU_COUNT];
 
     uint32_t requested_reset;
+    /* Whether the cores start with their coprocessors on. */
+    bool cp_at_reset;
 } Esp32SocState;

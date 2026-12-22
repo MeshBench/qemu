@@ -329,6 +329,21 @@ static void vhci_realize(DeviceState *dev, Error **errp)
     vhci_connect(s);
 }
 
+/* A board that restarts finds its controller as it first was: not started,
+ * and with no task. Left as it was, the controller answered that it was
+ * already enabled, nothing made its task again, and the host's first command
+ * was never answered. */
+static void vhci_reset(DeviceState *dev)
+{
+    Esp32VhciState *s = ESP32_VHCI(dev);
+
+    s->status = 0;
+    s->cb = 0;
+    s->task_started = 0;
+    s->sent = false;
+    s->rx_len = 0;
+}
+
 static Property vhci_props[] = {
     DEFINE_PROP_STRING("path", Esp32VhciState, path),
     DEFINE_PROP_STRING("hooks", Esp32VhciState, hooks),
@@ -340,6 +355,7 @@ static void vhci_class_init(ObjectClass *klass, void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = vhci_realize;
+    device_class_set_legacy_reset(dc, vhci_reset);
     dc->user_creatable = true;
     device_class_set_props(dc, vhci_props);
 }

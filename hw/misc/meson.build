@@ -185,7 +185,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
   'esp32_phya.c',
 ))
 
-system_ss.add(when: 'CONFIG_MESHBENCH_BOARD', if_true: files('mb_input.c', 'axp192.c'))
+system_ss.add(when: 'CONFIG_MESHBENCH_BOARD', if_true: files('mb_input.c', 'axp192.c', 'axp2101.c'))
 
 system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
   'esp32s3_cache.c',
