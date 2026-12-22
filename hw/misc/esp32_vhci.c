@@ -47,6 +47,10 @@ enum {
     REG_TASK_DELAY = 0x1c,
     REG_RX_BUF = 0x20,
     REG_TASK_STARTED = 0x28,
+    REG_TASK_STACK = 0x2c,
+    REG_TASK_PRIO = 0x30,
+    REG_TASK_WAIT = 0x34,
+    REG_SENT = 0x38,
 };
 
 static void vhci_connect(Esp32VhciState *s);
@@ -150,6 +154,19 @@ static uint64_t vhci_read(void *opaque, hwaddr addr, unsigned size)
         return VHCI_RX_BUF;
     case REG_TASK_STARTED:
         return s->task_started;
+    case REG_TASK_STACK:
+        return s->task_stack;
+    case REG_TASK_PRIO:
+        return s->task_prio;
+    case REG_TASK_WAIT:
+        return s->task_wait;
+    case REG_SENT: {
+        /* Read once: the host is told it may send again after each packet,
+         * and Zephyr's holds its next one until it is. */
+        bool sent = s->sent;
+        s->sent = false;
+        return sent;
+    }
     }
     return 0;
 }
@@ -170,6 +187,7 @@ static void vhci_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
         break;
     case REG_TX_LEN:
         vhci_send(s, s->tx_ptr, v);
+        s->sent = true;
         break;
     case REG_RX_ACK:
         s->rx_len = 0;
@@ -229,6 +247,22 @@ static const struct {
 
 static bool vhci_hooks(Esp32VhciState *s, Error **errp)
 {
+    /* The controller's task is made and put to sleep with the firmware's own
+     * calls. Its stack, priority and wait are the framework's: ESP-IDF counts
+     * the wait in 1 ms FreeRTOS ticks, Zephyr in ticks of its own. */
+    const struct {
+        const char *name;
+        uint32_t *to;
+    } fields[] = {
+        { "task_create", &s->task_create },
+        { "task_delay", &s->task_delay },
+        { "task_stack", &s->task_stack },
+        { "task_prio", &s->task_prio },
+        { "task_wait", &s->task_wait },
+    };
+    s->task_stack = 3072;
+    s->task_prio = 23;
+    s->task_wait = 1;
     g_auto(GStrv) pairs = g_strsplit(s->hooks ? s->hooks : "", ";", -1);
 
     for (int i = 0; pairs[i]; i++) {
@@ -241,12 +275,14 @@ static bool vhci_hooks(Esp32VhciState *s, Error **errp)
             error_setg(errp, "esp32-vhci: %s is not name=address", pairs[i]);
             return false;
         }
-        if (!strcmp(kv[0], "task_create")) {
-            s->task_create = at;
-            continue;
+        bool task = false;
+        for (int j = 0; j < ARRAY_SIZE(fields) && !task; j++) {
+            if (!strcmp(kv[0], fields[j].name)) {
+                *fields[j].to = at;
+                task = true;
+            }
         }
-        if (!strcmp(kv[0], "task_delay")) {
-            s->task_delay = at;
+        if (task) {
             continue;
         }
         size_t k;

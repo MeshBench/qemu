@@ -1,5 +1,5 @@
 /*
- * The ESP32 Bluetooth controller, as far as Bluedroid can see it: the calls
+ * The ESP32 Bluetooth controller, as far as the host stack can see it: the calls
  * the host makes into Espressif's controller, answered here instead and
  * carried to the esp32-vhci device as HCI packets. QEMU sends the board's
  * calls to these entry points in place of the controller's own, which drive
@@ -18,6 +18,11 @@
         .set    REG_TASK_CREATE, 0x18
         .set    REG_TASK_DELAY, 0x1c
         .set    REG_RX_BUF, 0x20
+        .set    REG_TASK_STARTED, 0x28
+        .set    REG_TASK_STACK, 0x2c
+        .set    REG_TASK_PRIO, 0x30
+        .set    REG_TASK_WAIT, 0x34
+        .set    REG_SENT, 0x38
 
         .section .text
         .literal_position
@@ -75,18 +80,18 @@ vhci_controller_enable:
         s32i    a10, a8, REG_STATUS
         /* Its own task, as the real controller has, so packets reach the
          * host from a task and never from an interrupt. Created once. */
-        l32i    a9, a8, REG_CB + 0x24   /* REG_TASK_STARTED */
+        l32i    a9, a8, REG_TASK_STARTED
         bnez    a9, 2f
         movi    a9, 1
-        s32i    a9, a8, REG_CB + 0x24
+        s32i    a9, a8, REG_TASK_STARTED
+        l32i    a12, a8, REG_TASK_STACK
+        l32i    a14, a8, REG_TASK_PRIO
         l32i    a8, a8, REG_TASK_CREATE
         movi    a9, 0x7fffffff          /* tskNO_AFFINITY, the seventh argument */
         s32i    a9, a1, 0
         movi    a10, vhci_pump
         l32r    a11, .Lname
-        movi    a12, 3072
         movi    a13, 0
-        movi    a14, 23                 /* the controller's own priority */
         movi    a15, 0
         callx8  a8
 2:      movi    a2, 0
@@ -122,9 +127,17 @@ vhci_host_register_callback:            /* esp_err_t (const esp_vhci_host_callba
 
         .align  4
         .global vhci_pump
-vhci_pump:                              /* the controller's task: deliver, then sleep a tick */
+vhci_pump:                              /* the controller's task: deliver, then sleep */
         entry   a1, 32
 3:      l32r    a8, .Lregs
+        l32i    a11, a8, REG_SENT       /* a packet taken since last asked */
+        beqz    a11, 6f
+        l32i    a9, a8, REG_CB
+        beqz    a9, 6f
+        l32i    a9, a9, 0               /* notify_host_send_available() */
+        beqz    a9, 6f
+        callx8  a9
+6:      l32r    a8, .Lregs
         l32i    a11, a8, REG_RX_LEN
         beqz    a11, 5f
         l32i    a9, a8, REG_CB
@@ -138,8 +151,9 @@ vhci_pump:                              /* the controller's task: deliver, then 
         s32i    a9, a8, REG_RX_ACK
         memw
         j       3b
-5:      l32i    a8, a8, REG_TASK_DELAY
-        movi    a10, 1
+5:      l32i    a10, a8, REG_TASK_WAIT
+        movi    a11, 0                  /* the high half, where a tick count is 64 bits */
+        l32i    a8, a8, REG_TASK_DELAY
         callx8  a8
         j       3b
 
