@@ -63,6 +63,7 @@
  * while the bits inside it are the same, so where it is comes from a property
  * and what is in it does not. */
 #define A_MEAS1_CTRL2_S3   0x0C
+#define A_MEAS2_CTRL2_S3   0x30
 #define R_MEAS1_DATA_MASK  0xFFFF
 #define R_MEAS1_DONE       (1u << 16)
 #define R_MEAS1_START      (1u << 17)
@@ -85,6 +86,14 @@ static int adc_channel(uint32_t ctrl2)
         }
     }
     return 0;
+}
+
+/* The two converters are the same register twice. A board that reads the second
+ * and finds it never done stops where it stands: the T-Beam 1W has a
+ * thermistor on it, and never reached its radio. */
+static bool is_conversion(Esp32s3SarAdcState *s, hwaddr addr)
+{
+    return addr == s->meas_off || (s->meas2_off && addr == s->meas2_off);
 }
 
 static void esp32s3_saradc_recv(void *opaque)
@@ -162,14 +171,15 @@ static uint64_t esp32s3_saradc_read(void *opaque, hwaddr addr, unsigned int size
          * never finishes, which is what this was. */
         return (v & ~(uint32_t)R_TSENS_OUT_MASK) | s->tsens_ready_bit | TSENS_CODE;
     }
-    if (addr == s->meas_off) {
+    if (is_conversion(s, addr)) {
         /* A conversion on this part takes tens of microseconds and the driver
          * spins on the bit rather than waiting on an interrupt. Answering the
          * first poll costs the guest nothing it would notice and saves the
          * host a timer for a peripheral nobody is timing. */
         if (v & R_MEAS1_START) {
             v |= R_MEAS1_DONE;
-            v = (v & ~R_MEAS1_DATA_MASK) | s->raw[adc_channel(v)];
+            v = (v & ~R_MEAS1_DATA_MASK) |
+                (addr == s->meas_off ? s->raw : s->raw2)[adc_channel(v)];
         }
     }
     return v;
@@ -180,7 +190,7 @@ static void esp32s3_saradc_write(void *opaque, hwaddr addr, uint64_t value,
 {
     Esp32s3SarAdcState *s = ESP32S3_SARADC(opaque);
 
-    if (addr == s->meas_off) {
+    if (is_conversion(s, addr)) {
         /* Done and data are the peripheral's to say. Keeping them out of what
          * is stored is what makes dropping start and raising it again start a
          * new conversion rather than return the last one. */
@@ -219,6 +229,7 @@ static void esp32s3_saradc_init(Object *obj)
 static Property esp32s3_saradc_props[] = {
     DEFINE_PROP_STRING("path", Esp32s3SarAdcState, path),
     DEFINE_PROP_UINT32("meas-offset", Esp32s3SarAdcState, meas_off, A_MEAS1_CTRL2_S3),
+    DEFINE_PROP_UINT32("meas2-offset", Esp32s3SarAdcState, meas2_off, A_MEAS2_CTRL2_S3),
     DEFINE_PROP_UINT32("tsens-offset", Esp32s3SarAdcState, tsens_off, A_TSENS_CTRL_S3),
     DEFINE_PROP_UINT32("tsens-ready-bit", Esp32s3SarAdcState, tsens_ready_bit,
                        R_TSENS_READY_S3),

@@ -574,6 +574,7 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
     {
         DeviceState *adc = qdev_new(TYPE_ESP32S3_SARADC);
         qdev_prop_set_uint32(adc, "meas-offset", 0x54);
+        qdev_prop_set_uint32(adc, "meas2-offset", 0x94);
         qdev_prop_set_uint32(adc, "tsens-offset", 0x4C);
         qdev_prop_set_uint32(adc, "tsens-ready-bit", 0);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(adc), &error_fatal);

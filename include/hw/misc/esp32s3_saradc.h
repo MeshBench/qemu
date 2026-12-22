@@ -26,10 +26,16 @@ struct Esp32s3SarAdcState {
      * reads. Set at bring-up and updated over the board's input channel. */
     uint16_t raw[ESP32S3_SARADC_CHANNELS];
 
+    /* The same for the second converter. Nothing here is wired to it, so its
+     * pins read as unconnected, which a firmware takes for a missing sensor. */
+    uint16_t raw2[ESP32S3_SARADC_CHANNELS];
+
     /* Where this part keeps the two registers that mean something, and which
      * bit of the temperature one says a reading is ready. The original ESP32
      * has no such bit at all, which is what zero means here. */
     uint32_t meas_off;
+    /* The second converter's, or zero on a part it has not been placed on. */
+    uint32_t meas2_off;
     uint32_t tsens_off;
     uint32_t tsens_ready_bit;
 
