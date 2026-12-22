@@ -102,14 +102,21 @@ static uint64_t esp32s3_wifi_read(void *opaque, hwaddr addr, unsigned int size)
 
     return r;
 }
+/* The line follows what is pending and asked for. A driver stopping the radio
+ * clears the mask and then takes its handler away, so an event raised past the
+ * mask jumps to address zero: a firmware that started and stopped its Wi-Fi at
+ * boot restarted for ever on the next beacon. */
+static void update_irq(Esp32WifiState *s) {
+    qemu_set_irq(s->irq, (s->raw_interrupt & s->mem[R_S3_WIFI_DMA_INT_ENA]) != 0);
+}
+
 static void set_interrupt(Esp32WifiState *s,int e) {
     s->raw_interrupt |= e;
-    qemu_set_irq(s->irq, 1);
+    update_irq(s);
 }
 
 static void esp32s3_frame_delivered(Esp32WifiState *s){
-    s->raw_interrupt |= 0x80;
-    qemu_set_irq(s->irq, 1);
+    set_interrupt(s, 0x80);
 }
 
 static void esp32s3_wifi_write(void *opaque, hwaddr addr, uint64_t value,
@@ -127,8 +134,7 @@ static void esp32s3_wifi_write(void *opaque, hwaddr addr, uint64_t value,
             break;
         case A_S3_WIFI_DMA_INT_CLR:
             s->raw_interrupt &= ~value;
-            if(s->raw_interrupt == 0)
-                qemu_set_irq(s->irq, 0);
+            update_irq(s);
             break;
         case A_S3_WIFI_DMA_OUTLINK:
             if (value & 0xc0000000) {                        
@@ -148,6 +154,9 @@ static void esp32s3_wifi_write(void *opaque, hwaddr addr, uint64_t value,
             }
     }
     s->mem[addr/4]=value;
+    if (addr == A_S3_WIFI_DMA_INT_ENA) {
+        update_irq(s);
+    }
     /* The station's own address, as the firmware tells the MAC to answer to
      * it: the low four bytes, then the high two. The access point addresses
      * its replies to this, so it is the firmware's view rather than the
@@ -173,6 +182,10 @@ static uint32_t esp_wifi_noise(void)
 
 static void esp32s3_send_frame(Esp32WifiState *s, mac80211_frame *frame,int length, int signal_strength) {    
     if(s->dma_inlink_address==0) return;
+    /* A receiver told to stop hears nothing. Its buffers are the driver's to
+     * free from then on, so a frame written into one lands in somebody else's
+     * memory. */
+    if(!(s->mem[R_S3_WIFI_DMA_IN_STATUS] & S3_WIFI_RX_ENABLE)) return;
     uint8_t *header=malloc(sizeof(wifi_pkt_rx_ctrl_c3_t)+length);
     memset(header,0,sizeof(wifi_pkt_rx_ctrl_c3_t)+length);
     wifi_pkt_rx_ctrl_c3_t *pkt=(wifi_pkt_rx_ctrl_c3_t *)header;
@@ -240,6 +253,7 @@ static void esp32s3_wifi_reset_enter(Object *obj, ResetType type)
 
     s->dma_inlink_address=0;
     s->dma_inlink_ptr=0;
+    s->raw_interrupt=0;
     memset(s->mem,0,sizeof(s->mem));
     Esp32_WLAN_reset_ap(s);
 }
