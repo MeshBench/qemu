@@ -67,6 +67,11 @@ static void esp32s3_usj_update_irq(ESP32S3UsbSerialJtagState *s)
     qemu_set_irq(s->irq, (s->int_raw & s->int_ena & INT_MASK) != 0);
 }
 
+static bool esp32s3_usj_unplugged(ESP32S3UsbSerialJtagState *s)
+{
+    return s->otg && esp32s3_usb_otg_attached(s->otg);
+}
+
 /* Push what the guest has written towards whatever is on the other end. */
 static void esp32s3_usj_flush(ESP32S3UsbSerialJtagState *s)
 {
@@ -78,7 +83,9 @@ static void esp32s3_usj_flush(ESP32S3UsbSerialJtagState *s)
          * console is started - must not stall the guest, or a board would
          * hang at its first printf until somebody opened a window.
          */
-        qemu_chr_fe_write(&s->chr, &b, 1);
+        if (!esp32s3_usj_unplugged(s)) {
+            qemu_chr_fe_write(&s->chr, &b, 1);
+        }
     }
     /* The FIFO has been taken, which is what this interrupt means. */
     s->int_raw |= INT_SERIAL_IN_EMPTY;
@@ -189,6 +196,10 @@ static const MemoryRegionOps esp32s3_usj_ops = {
 static int esp32s3_usj_can_receive(void *opaque)
 {
     ESP32S3UsbSerialJtagState *s = ESP32S3_USB_SERIAL_JTAG(opaque);
+
+    if (esp32s3_usj_unplugged(s)) {
+        return esp32s3_usb_otg_can_receive(s->otg);
+    }
     return fifo8_num_free(&s->out_fifo);
 }
 
@@ -196,6 +207,10 @@ static void esp32s3_usj_receive(void *opaque, const uint8_t *buf, int size)
 {
     ESP32S3UsbSerialJtagState *s = ESP32S3_USB_SERIAL_JTAG(opaque);
 
+    if (esp32s3_usj_unplugged(s)) {
+        esp32s3_usb_otg_receive(s->otg, buf, size);
+        return;
+    }
     for (int i = 0; i < size && !fifo8_is_full(&s->out_fifo); i++) {
         fifo8_push(&s->out_fifo, buf[i]);
     }
@@ -218,8 +233,10 @@ static void esp32s3_usj_sof(void *opaque)
 {
     ESP32S3UsbSerialJtagState *s = ESP32S3_USB_SERIAL_JTAG(opaque);
 
-    s->int_raw |= INT_SOF;
-    esp32s3_usj_update_irq(s);
+    if (!esp32s3_usj_unplugged(s)) {
+        s->int_raw |= INT_SOF;
+        esp32s3_usj_update_irq(s);
+    }
     timer_mod_ns(s->sof_timer,
                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SOF_PERIOD_NS);
 }

@@ -74,6 +74,7 @@
 
 #include "cpu_esp32s3.h"
 
+#include "hw/misc/esp32s3_usb_otg.h"
 #include "hw/misc/esp32s3_usb_serial_jtag.h"
 #include "hw/display/esp_rgb.h"
 
@@ -169,6 +170,7 @@ typedef struct Esp32s3SocState {
     ESP32S3SysTimerState systimer;
 
     ESP32S3UsbSerialJtagState jtag;
+    ESP32S3UsbOtgState otg;
     ESPRgbState rgb;
 
     MemoryRegion iomem;
@@ -931,6 +933,7 @@ static void esp32s3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
     object_initialize_child(OBJECT(ss), "jtag", &ss->jtag,
                             TYPE_ESP32S3_USB_SERIAL_JTAG);
+    object_initialize_child(OBJECT(ss), "otg", &ss->otg, TYPE_ESP32S3_USB_OTG);
     object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
     object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
 
@@ -978,6 +981,14 @@ static void esp32s3_machine_init(MachineState *machine)
         sysbus_connect_irq(SYS_BUS_DEVICE(&ss->jtag), 0,
                            qdev_get_gpio_in(intmatrix_dev,
                                             ETS_USB_SERIAL_JTAG_INTR_SOURCE));
+        /* And the controller that shares its pins, on the same cable. */
+        ss->jtag.otg = &ss->otg;
+        ss->otg.chr = &ss->jtag.chr;
+        sysbus_realize(SYS_BUS_DEVICE(&ss->otg), &error_fatal);
+        mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->otg), 0);
+        memory_region_add_subregion_overlap(sys_mem, DR_REG_USB_BASE, mr, 0);
+        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->otg), 0,
+                           qdev_get_gpio_in(intmatrix_dev, ETS_USB_INTR_SOURCE));
     }
 
     /* SPI1 controller (SPI Flash) */

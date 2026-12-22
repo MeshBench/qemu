@@ -11,6 +11,7 @@
 #include "chardev/char-fe.h"
 #include "qemu/fifo8.h"
 #include "qemu/timer.h"
+#include "hw/misc/esp32s3_usb_otg.h"
 
 #define TYPE_ESP32S3_USB_SERIAL_JTAG "misc.esp32s3.usb_serial_jtag"
 #define ESP32S3_USB_SERIAL_JTAG(obj) \
@@ -26,6 +27,10 @@ typedef struct ESP32S3UsbSerialJtagState {
     MemoryRegion iomem;
     CharBackend chr;
     qemu_irq irq;
+
+    /* The chip's other USB controller. The two share the pins, so while the
+     * firmware has that one attached this one is off the cable. */
+    ESP32S3UsbOtgState *otg;
 
     /* in is guest to host, out is host to guest, named as the registers are. */
     Fifo8 in_fifo;
