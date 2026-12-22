@@ -484,7 +484,13 @@ static void esp32s3_spi_reset_hold(Object *obj, ResetType type)
 
     s->mem_user2 = FIELD_DP32(s->mem_user2, SPI_MEM_USER2, USR_COMMAND_BITLEN, 7);
 
-    /* In case more registers are supported in the future (MEM_MISC, MEM_TX_CRC, ...)
+    /* CS1, the PSRAM's, starts disabled. Started enabled, the PSRAM answered
+     * every flash command until something wrote this register, and the two
+     * replies came back mixed: MCUboot never writes it, so on a board with
+     * PSRAM it read a flash id no part has and found no image to boot. */
+    s->misc = R_SPI_MEM_MISC_CS1_DIS_MASK;
+
+    /* In case more registers are supported in the future (MEM_TX_CRC, ...)
      * update this function with their default values */
 }
 
