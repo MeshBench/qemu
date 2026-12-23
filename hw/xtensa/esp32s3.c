@@ -75,6 +75,7 @@
 #include "cpu_esp32s3.h"
 
 #include "hw/misc/esp32s3_usb_otg.h"
+#include "hw/misc/esp32s3_i2s.h"
 #include "hw/misc/esp32s3_usb_serial_jtag.h"
 #include "hw/display/esp_rgb.h"
 
@@ -158,6 +159,7 @@ typedef struct Esp32s3SocState {
     ESP32S3EfuseState efuse;
     ESP32S3ClockState clock;
     ESP32S3GdmaState gdma;
+    ESP32S3I2sState i2s[2];
     ESP32S3ShaState sha;
     ESP32S3AesState aes;
     ESP32S3RsaState rsa;
@@ -933,6 +935,8 @@ static void esp32s3_machine_init(MachineState *machine)
     object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
 
     object_initialize_child(OBJECT(ss), "gdma", &ss->gdma, TYPE_ESP32S3_GDMA);
+    object_initialize_child(OBJECT(ss), "i2s0", &ss->i2s[0], TYPE_ESP32S3_I2S);
+    object_initialize_child(OBJECT(ss), "i2s1", &ss->i2s[1], TYPE_ESP32S3_I2S);
     object_initialize_child(OBJECT(ss), "sha", &ss->sha, TYPE_ESP32S3_SHA);
     object_initialize_child(OBJECT(ss), "aes", &ss->aes, TYPE_ESP32S3_AES);
     object_initialize_child(OBJECT(ss), "rsa", &ss->rsa, TYPE_ESP32S3_RSA);
@@ -1149,6 +1153,13 @@ static void esp32s3_machine_init(MachineState *machine)
         ss->gpspi2.dma_peri = GDMA_SPI2;
         ss->gpspi3.gdma = ESP_GDMA(&ss->gdma);
         ss->gpspi3.dma_peri = GDMA_SPI3;
+        for (int i = 0; i < ARRAY_SIZE(ss->i2s); i++) {
+            ss->i2s[i].gdma = ESP_GDMA(&ss->gdma);
+            ss->i2s[i].dma_peri = i ? GDMA_I2S1 : GDMA_I2S0;
+            sysbus_realize(SYS_BUS_DEVICE(&ss->i2s[i]), &error_fatal);
+            memory_region_add_subregion_overlap(sys_mem, i ? DR_REG_I2S1_BASE : DR_REG_I2S_BASE,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->i2s[i]), 0), 0);
+        }
         /* Connect the IRQs to the Interrupt Matrix */
         for (int i = 0; i < ESP32S3_GDMA_CHANNEL_COUNT; i++) {
             qdev_connect_gpio_out_named(DEVICE(&ss->gdma), ESP_GDMA_IRQ_IN_NAME, i,

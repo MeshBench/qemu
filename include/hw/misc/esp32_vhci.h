@@ -13,6 +13,7 @@ struct Esp32VhciState {
     int fd;
     uint32_t status, cb, tx_ptr, task_create, task_delay, task_started;
     uint32_t task_stack, task_prio, task_wait;
+    uint32_t tx_power;
     bool sent;
     uint8_t *rx_buf;
     uint32_t rx_len;

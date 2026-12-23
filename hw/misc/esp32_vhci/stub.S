@@ -23,6 +23,7 @@
         .set    REG_TASK_PRIO, 0x30
         .set    REG_TASK_WAIT, 0x34
         .set    REG_SENT, 0x38
+        .set    REG_TX_POWER, 0x3c
 
         .section .text
         .literal_position
@@ -123,6 +124,25 @@ vhci_host_register_callback:            /* esp_err_t (const esp_vhci_host_callba
         l32r    a8, .Lregs
         s32i    a2, a8, REG_CB
         movi    a2, 0
+        retw
+
+        /* The transmit power goes straight to the controller rather than over
+         * HCI. There is no air to send into, so it is only remembered. */
+        .align  4
+        .global vhci_tx_power_set       /* esp_err_t (type, level) */
+vhci_tx_power_set:
+        entry   a1, 32
+        l32r    a8, .Lregs
+        s32i    a3, a8, REG_TX_POWER
+        movi    a2, 0
+        retw
+
+        .align  4
+        .global vhci_tx_power_get       /* esp_power_level_t (type) */
+vhci_tx_power_get:
+        entry   a1, 32
+        l32r    a8, .Lregs
+        l32i    a2, a8, REG_TX_POWER
         retw
 
         .align  4

@@ -51,6 +51,7 @@ enum {
     REG_TASK_PRIO = 0x30,
     REG_TASK_WAIT = 0x34,
     REG_SENT = 0x38,
+    REG_TX_POWER = 0x3c,
 };
 
 static void vhci_connect(Esp32VhciState *s);
@@ -160,6 +161,8 @@ static uint64_t vhci_read(void *opaque, hwaddr addr, unsigned size)
         return s->task_prio;
     case REG_TASK_WAIT:
         return s->task_wait;
+    case REG_TX_POWER:
+        return s->tx_power;
     case REG_SENT: {
         /* Read once: the host is told it may send again after each packet,
          * and Zephyr's holds its next one until it is. */
@@ -195,6 +198,9 @@ static void vhci_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
         break;
     case REG_TASK_STARTED:
         s->task_started = v;
+        break;
+    case REG_TX_POWER:
+        s->tx_power = v;
         break;
     }
 }
@@ -243,6 +249,8 @@ static const struct {
     { "check_send_available", ESP32_VHCI_HOST_CHECK_SEND_AVAILABLE },
     { "send_packet", ESP32_VHCI_HOST_SEND_PACKET },
     { "register_callback", ESP32_VHCI_HOST_REGISTER_CALLBACK },
+    { "tx_power_set", ESP32_VHCI_TX_POWER_SET },
+    { "tx_power_get", ESP32_VHCI_TX_POWER_GET },
 };
 
 static bool vhci_hooks(Esp32VhciState *s, Error **errp)
@@ -342,6 +350,7 @@ static void vhci_reset(DeviceState *dev)
     s->task_started = 0;
     s->sent = false;
     s->rx_len = 0;
+    s->tx_power = 0;
 }
 
 static Property vhci_props[] = {

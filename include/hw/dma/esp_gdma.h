@@ -107,6 +107,7 @@ typedef struct {
     uint32_t bfr_bfr_desc_addr; // Address of the previous descriptor (n - 1)
     uint32_t priority;
     uint32_t peripheral;
+    uint32_t stream_addr;       // Where a paced transfer has got to, 0 before its first buffer
     /* Interrupt related registers */
     DmaIntState int_state;
 } DmaConfigState;
@@ -157,6 +158,16 @@ bool esp_gdma_get_channel_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir
 
 bool esp_gdma_read_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint32_t size);
 bool esp_gdma_write_channel(ESPGdmaState *s, uint32_t chan, uint8_t* buffer, uint32_t size);
+
+/**
+ * @brief A transfer paced by its peripheral, a buffer at a time, round a list that may never end.
+ *
+ * `esp_gdma_stream_bytes` is the size of the buffer the channel has reached, 0 where it has none.
+ * `esp_gdma_stream_done` reports that buffer finished and goes on to the next. An OUT buffer's
+ * contents are left where they are, and an IN buffer is filled with zeros.
+ */
+uint32_t esp_gdma_stream_bytes(ESPGdmaState *s, uint32_t chan, int dir);
+void esp_gdma_stream_done(ESPGdmaState *s, uint32_t chan, int dir);
 
 
 /**
