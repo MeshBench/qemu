@@ -19,9 +19,9 @@ echo DBG
 # Windows emulator nobody could otherwise have. The msys2 script this replaces
 # recorded the same trap.
 #
-# No SDL, no slirp: MeshBench drives QEMU headless over sockets and never asks
-# for a window or for user networking, and each linked library is one more
-# thing a downloaded emulator can fail to start without.
+# No SDL: MeshBench drives QEMU headless over sockets and never asks for a
+# window. slirp is on because every ESP32 board with Wi-Fi is given a user
+# network, and it is asked for by name so that a build without it fails here.
 #
 # Not --static, which the msys2 build used: Fedora's mingw64 packages ship
 # DLLs, not static archives, so the libraries travel beside the binary in the
@@ -32,7 +32,7 @@ echo DBG
     --cross-prefix=x86_64-w64-mingw32- \
     --datadir=share/qemu \
     --disable-sdl \
-    --disable-slirp \
+    --enable-slirp \
     --disable-werror \
     --enable-gcrypt \
     --enable-pixman \

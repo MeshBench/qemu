@@ -16,11 +16,10 @@ set -euo pipefail
 # cost of tracking is that a newer GCC finds new warnings, which is why the
 # configure for this leg turns -Werror off.
 #
-# No mingw64-libslirp: Fedora does not package one, which is why QEMU's own
-# Windows cross image has no slirp either. MeshBench never passes -netdev or
-# -nic - the radio is a chardev socket - so user networking is not something
-# this archive is missing, and the configure disables it explicitly rather
-# than letting the feature detection decide quietly.
+# Fedora has no mingw64-libslirp, so it is built here from the revision QEMU's
+# own subprojects/slirp.wrap names. MeshBench gives every ESP32 board with
+# Wi-Fi a user network (-netdev user), and a QEMU without slirp refuses that
+# and exits before the firmware runs.
 
 dnf -y install \
     bison \
@@ -56,3 +55,31 @@ command -v x86_64-w64-mingw32-pkg-config >/dev/null || {
     exit 1
 }
 x86_64-w64-mingw32-gcc --version | head -1
+
+# libslirp, into the same sysroot as the packages above, where QEMU's configure
+# and bundle-cross-win-dlls.sh both look.
+wrap="$(dirname "$0")/../../../subprojects/slirp.wrap"
+url=$(sed -n 's/^url = //p' "$wrap")
+revision=$(sed -n 's/^revision = //p' "$wrap")
+src=$(mktemp -d)
+git init -q "$src"
+git -C "$src" fetch -q --depth 1 "$url" "$revision"
+git -C "$src" checkout -q FETCH_HEAD
+cross="$src/win64.ini"
+cat > "$cross" <<'EOF'
+[binaries]
+c = 'x86_64-w64-mingw32-gcc'
+ar = 'x86_64-w64-mingw32-ar'
+strip = 'x86_64-w64-mingw32-strip'
+windres = 'x86_64-w64-mingw32-windres'
+pkg-config = 'x86_64-w64-mingw32-pkg-config'
+[host_machine]
+system = 'windows'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+EOF
+meson setup "$src/build" "$src" --cross-file "$cross" --buildtype release \
+    --prefix /usr/x86_64-w64-mingw32/sys-root/mingw --libdir lib
+meson install -C "$src/build"
+x86_64-w64-mingw32-pkg-config --modversion slirp

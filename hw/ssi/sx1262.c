@@ -708,6 +708,28 @@ static void sx1262_release(SX1262State *s)
 }
 
 /*
+ * Wait up to wait_ms for the engine to have said something: above zero when it
+ * has, zero when it has not, below zero when the socket is broken. Interrupted
+ * counts as not yet, because the answer to both is to look again.
+ *
+ * Windows waits on the socket itself rather than on QEMU's file descriptor for
+ * it, which only the C library understands, and g_poll there takes neither.
+ */
+static int sx1262_engine_wait(SX1262State *s, int wait_ms)
+{
+#ifdef _WIN32
+    WSAPOLLFD p = { .fd = _get_osfhandle(s->sock->fd), .events = POLLRDNORM };
+
+    return WSAPoll(&p, 1, wait_ms);
+#else
+    GPollFD p = { .fd = s->sock->fd, .events = G_IO_IN };
+    int r = g_poll(&p, 1, wait_ms);
+
+    return r < 0 && errno == EINTR ? 0 : r;
+#endif
+}
+
+/*
  * One millisecond of the guest's virtual time.
  *
  * Runs under the big QEMU lock, from whichever thread found the deadline due,
@@ -728,15 +750,11 @@ static void sx1262_lockstep_ms(void *opaque)
     timer_mod(s->ms_timer, s->start_ns + (int64_t)(s->sim_ms + 1) * SCALE_MS);
     sx1262_ack_if_reached(s);
     while (s->lockstep && s->sock) {
-        GPollFD p = { .fd = s->sock->fd, .events = G_IO_IN };
         /* Take what has arrived without waiting; wait only when the CPU has
          * caught up with what the engine allowed. */
         int wait = s->sim_ms >= s->granted ? 1000 : 0;
-        int r = g_poll(&p, 1, wait);
+        int r = sx1262_engine_wait(s, wait);
 
-        if (r < 0 && errno == EINTR) {
-            continue;
-        }
         if (r == 0 && wait == 0) {
             break;
         }
@@ -919,14 +937,6 @@ static void sx1262_realize(SSIPeripheral *dev, Error **errp)
     if (s->lockstep && !(s->bridge && *s->bridge)) {
         s->lockstep = false;
     }
-#ifdef _WIN32
-    /* The hold waits on the engine's socket, and a Windows socket cannot be
-     * polled the way the rest of this file reads it. */
-    if (s->lockstep) {
-        warn_report("sx1262: lockstep is not available on Windows; this board runs free");
-        s->lockstep = false;
-    }
-#endif
 
     if (s->bridge && *s->bridge) {
         if (!sx1262_join_engine(s, errp)) {
