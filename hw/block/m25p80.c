@@ -652,6 +652,8 @@ static void flash_erase(Flash *s, int offset, FlashCMD cmd)
     }
     memset(s->storage + offset, 0xff, len);
     flash_sync_area(s, offset, len);
+    /* The part drops the write enable latch as an erase finishes. */
+    s->write_enable = false;
 }
 
 static inline void flash_sync_dirty(Flash *s, int64_t newpage)
@@ -1587,6 +1589,14 @@ static int m25p80_cs(SSIPeripheral *ss, bool select)
     if (select) {
         if (s->state == STATE_COLLECTING_VAR_LEN_DATA) {
             complete_collecting_data(s);
+        }
+        /* And as a page program finishes. Left set, a bootloader's write to
+         * flash had ESP-IDF read the latch back as a status bit, write it
+         * again and take its not sticking for a fault: the application
+         * asserted on its first boot. SST's auto-increment keeps it until it
+         * is told to stop. */
+        if (s->state == STATE_PAGE_PROGRAM && !s->aai_enable) {
+            s->write_enable = false;
         }
         s->len = 0;
         s->pos = 0;
