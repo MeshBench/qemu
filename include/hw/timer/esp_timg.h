@@ -43,8 +43,8 @@
 /**
  * And their associated frequencies
  */
-#define ESP_APB_CLK             80000000UL
-#define ESP_XTAL_CLK            40000000UL
+#define ESP_APB_CLK             80000000ULL
+#define ESP_XTAL_CLK            40000000ULL
 #define ESP_RC_SLOW_FREQ        136000
 #define ESP_RC_FAST_FREQ        17500000
 #define ESP_RC_FAST_DIV_FREQ    (ESP_RC_FAST_FREQ / 256)

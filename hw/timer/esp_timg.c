@@ -60,7 +60,7 @@ static inline QEMUTimer* esp_virtual_counter_get_timer(ESPVirtualCounter *counte
 
 static void esp_virtual_counter_alarm_in_ticks(ESPVirtualCounter *counter, int64_t ticks)
 {
-    int64_t delay_ns = (ticks * (1000000000UL / counter->frequency));
+    int64_t delay_ns = (ticks * (1000000000ULL / counter->frequency));
     const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     /* This function will reschedule the clock if it was already scheduled */
     counter->base = now;
@@ -112,6 +112,10 @@ static void esp_timg_rtc_cali_update(ESPTimgState *s, uint32_t value)
         const uint32_t max_count = FIELD_EX32(value, TIMG_RTCCALICFG, MAX);
 
         /* Calculate how many clock cycle it would require to the XTAL_CLK to reach this count */
+        /* 40 MHz times the count does not fit in 32 bits, which is all an unsigned
+         * long has on Windows: the slow clock came out a dozen times too short,
+         * and firmware timing itself by it waited for ever. */
+        QEMU_BUILD_BUG_ON(sizeof(ESP_XTAL_CLK) < sizeof(uint64_t));
         const uint32_t xtal_count = (ESP_XTAL_CLK * max_count) / freq;
 
         /* Save this count in the RTC Calibration register 1 */
