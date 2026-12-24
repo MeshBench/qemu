@@ -37,7 +37,12 @@ void esp32_uart_update_irq(ESP32UARTState *s)
 
     uint32_t tx_empty_raw = (fifo8_num_used(&s->tx_fifo) <= s->tx_empty_threshold);
     uint32_t rx_full_raw = (fifo8_num_used(&s->rx_fifo) >= s->rx_full_threshold);
-    uint32_t tx_done_raw = (fifo8_num_used(&s->tx_fifo) == 0);
+    /* Latched as the last byte leaves, and cleared by software: the ROM's
+     * uart_tx_wait_idle clears it and waits for it to read clear, which it
+     * never does if it follows the FIFO being empty. esp-flasher-stub calls it
+     * before it says hello.
+     */
+    uint32_t tx_done_raw = s->tx_done ? 1 : 0;
     uint32_t rxfifo_tout_raw = (s->rxfifo_tout) ? 1 : 0;
 
     uint32_t int_raw = s->reg[R_UART_INT_RAW];
@@ -147,6 +152,9 @@ static void uart_write(void *opaque, hwaddr addr,
         if (value & R_UART_INT_CLR_RXFIFO_TOUT_MASK) {
             s->rxfifo_tout = false;
         }
+        if (value & R_UART_INT_CLR_TX_DONE_MASK) {
+            s->tx_done = false;
+        }
         break;
 
     case A_UART_INT_ENA:
@@ -219,6 +227,7 @@ static gboolean uart_transmit(void *do_not_use, GIOCondition cond, void *opaque)
     /* drain the fifo instantly, if the char device backend is not connected */
     if (!qemu_chr_fe_backend_open(&s->chr)) {
         fifo8_reset(&s->tx_fifo);
+        s->tx_done = true;
         return FALSE;
     }
 
@@ -227,6 +236,7 @@ static gboolean uart_transmit(void *do_not_use, GIOCondition cond, void *opaque)
         int r = qemu_chr_fe_write(&s->chr, &b, 1);
         if (r == 1) {
             fifo8_pop(&s->tx_fifo);
+            s->tx_done = fifo8_num_used(&s->tx_fifo) == 0;
         } else {
             s->tx_watch_handle = qemu_chr_fe_add_watch(&s->chr, G_IO_OUT | G_IO_HUP,
                                                        uart_transmit, s);
@@ -330,6 +340,8 @@ static void esp32_uart_reset_hold(Object *obj, ResetType type)
     }
     timer_del(&s->throttle_timer);
     s->throttle_rx = false;
+    s->rxfifo_tout = false;
+    s->tx_done = false;
     s->rx_tout_ena = false;
     s->tx_empty_threshold = 0;
     s->rx_full_threshold = 0;

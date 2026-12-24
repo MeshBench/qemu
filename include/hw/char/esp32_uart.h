@@ -87,6 +87,7 @@ typedef struct ESPUARTState {
     QEMUTimer rx_timeout_timer;
     bool throttle_rx;
     bool rxfifo_tout;
+    bool tx_done;
     unsigned baud_rate;
     /* What the divider is measured against. The rate a firmware asks for is a
      * divider of this, so assuming it is assuming the answer: fixed at 40 MHz,
