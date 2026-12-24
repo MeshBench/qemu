@@ -86,6 +86,8 @@ typedef struct ESPUARTState {
     QEMUTimer throttle_timer;
     QEMUTimer rx_timeout_timer;
     bool throttle_rx;
+    bool rx_full_seen;      /* RXFIFO_FULL cleared by software, a moment ago */
+    QEMUTimer rx_full_timer;
     bool rxfifo_tout;
     bool tx_done;
     unsigned baud_rate;

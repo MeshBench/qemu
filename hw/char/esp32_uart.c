@@ -31,12 +31,23 @@ static gboolean uart_transmit(void *do_not_use, GIOCondition cond, void *opaque)
 static void uart_receive(void *opaque, const uint8_t *buf, int size);
 
 
+/* A character at 115200 is 87 us; longer, for a guest on the host's time. */
+#define RX_FULL_HOLD_NS (200 * SCALE_US)
+
 void esp32_uart_update_irq(ESP32UARTState *s)
 {
     bool irq = false;
 
     uint32_t tx_empty_raw = (fifo8_num_used(&s->tx_fifo) <= s->tx_empty_threshold);
-    uint32_t rx_full_raw = (fifo8_num_used(&s->rx_fifo) >= s->rx_full_threshold);
+    /* Clearing it holds until the FIFO next changes, or for about as long as a
+     * wire takes to bring another byte. The S3's ROM, going round
+     * its ports for a flasher, clears this, enables it, and only then stores
+     * that the port is the UART: raised again at once by bytes that came while
+     * it was looking elsewhere, its handler reads through the last port it
+     * tried and the ROM crashes before the flasher has an answer.
+     */
+    uint32_t rx_full_raw = !s->rx_full_seen &&
+                           fifo8_num_used(&s->rx_fifo) >= s->rx_full_threshold;
     /* Latched as the last byte leaves, and cleared by software: the ROM's
      * uart_tx_wait_idle clears it and waits for it to read clear, which it
      * never does if it follows the FIFO being empty. esp-flasher-stub calls it
@@ -91,6 +102,7 @@ static uint64_t uart_read(void *opaque, hwaddr addr, unsigned int size)
             error_report("esp_uart: read UART FIFO while it is empty");
         } else {
             r = fifo8_pop(&s->rx_fifo);
+            s->rx_full_seen = false;
             esp32_uart_update_irq(s);
             qemu_chr_fe_accept_input(&s->chr);
         }
@@ -151,6 +163,11 @@ static void uart_write(void *opaque, hwaddr addr,
         s->reg[addr / 4] = value;
         if (value & R_UART_INT_CLR_RXFIFO_TOUT_MASK) {
             s->rxfifo_tout = false;
+        }
+        if (value & R_UART_INT_CLR_RXFIFO_FULL_MASK) {
+            s->rx_full_seen = true;
+            timer_mod_ns(&s->rx_full_timer,
+                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + RX_FULL_HOLD_NS);
         }
         if (value & R_UART_INT_CLR_TX_DONE_MASK) {
             s->tx_done = false;
@@ -266,6 +283,7 @@ static void uart_receive(void *opaque, const uint8_t *buf, int size)
     }
 
     /* Move the data into the FIFO */
+    s->rx_full_seen = false;
     for (int i = 0; i < size && fifo8_num_free(&s->rx_fifo) > 0; i++) {
         fifo8_push(&s->rx_fifo, buf[i]);
     }
@@ -312,6 +330,13 @@ static void uart_throttle_timer_cb(void* opaque)
     qemu_chr_fe_accept_input(&s->chr);
 }
 
+static void uart_rx_full_timer_cb(void *opaque)
+{
+    ESP32UARTState *s = ESP32_UART(opaque);
+    s->rx_full_seen = false;
+    esp32_uart_update_irq(s);
+}
+
 static void uart_rx_timeout_timer_cb(void* opaque)
 {
     ESP32UARTState *s = ESP32_UART(opaque);
@@ -340,6 +365,8 @@ static void esp32_uart_reset_hold(Object *obj, ResetType type)
     }
     timer_del(&s->throttle_timer);
     s->throttle_rx = false;
+    timer_del(&s->rx_full_timer);
+    s->rx_full_seen = false;
     s->rxfifo_tout = false;
     s->tx_done = false;
     s->rx_tout_ena = false;
@@ -425,6 +452,7 @@ static void esp32_uart_init(Object *obj)
                         esp32_uart_set_apb_freq,
                         NULL,
                         obj);
+    timer_init_ns(&s->rx_full_timer, QEMU_CLOCK_VIRTUAL, uart_rx_full_timer_cb, s);
     timer_init_ns(&s->rx_timeout_timer, QEMU_CLOCK_VIRTUAL, uart_rx_timeout_timer_cb, s);
 }
 
