@@ -986,6 +986,8 @@ static void esp32s3_machine_init(MachineState *machine)
         memory_region_add_subregion_overlap(sys_mem, DR_REG_USB_BASE, mr, 0);
         sysbus_connect_irq(SYS_BUS_DEVICE(&ss->otg), 0,
                            qdev_get_gpio_in(intmatrix_dev, ETS_USB_INTR_SOURCE));
+        qdev_connect_gpio_out_named(DEVICE(&ss->rtc_cntl), ESP32S3_RTC_USB_PHY_OTG_GPIO, 0,
+                                    qdev_get_gpio_in(DEVICE(&ss->otg), 0));
     }
 
     /* SPI1 controller (SPI Flash) */

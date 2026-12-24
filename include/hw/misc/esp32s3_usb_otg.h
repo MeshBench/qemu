@@ -43,6 +43,7 @@ struct ESP32S3UsbOtgState {
 
     /* The cable: the serial port the USB Serial/JTAG also comes out of. */
     CharBackend *chr;
+    bool phy;                               /* the pins are this controller's */
 
     uint32_t regs[ESP32S3_USB_OTG_REGS_SIZE / 4];
     uint32_t gintsts;                       /* the latched bits only */

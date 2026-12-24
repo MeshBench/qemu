@@ -558,7 +558,24 @@ static void otg_attach(ESP32S3UsbOtgState *s, bool attached)
 
 bool esp32s3_usb_otg_attached(ESP32S3UsbOtgState *s)
 {
-    return !(R(s, DCTL) & DCTL_SFTDISCON);
+    return s->phy && !(R(s, DCTL) & DCTL_SFTDISCON);
+}
+
+/*
+ * The pins move between the two controllers on the RTC's say. The ROM's
+ * download mode starts this one as well as the USB Serial/JTAG and leaves the
+ * pins alone, so taking the cable on the soft connect alone cut a flasher off
+ * from the controller that was answering it.
+ */
+static void otg_set_phy(void *opaque, int n, int level)
+{
+    ESP32S3UsbOtgState *s = opaque;
+    bool was = esp32s3_usb_otg_attached(s);
+
+    s->phy = level;
+    if (was != esp32s3_usb_otg_attached(s)) {
+        otg_attach(s, !was);
+    }
 }
 
 int esp32s3_usb_otg_can_receive(ESP32S3UsbOtgState *s)
@@ -781,6 +798,7 @@ static void otg_init(Object *obj)
         fifo8_create(&s->tx[ep], 1024);
     }
     fifo8_create(&s->to_device, 512);
+    qdev_init_gpio_in(DEVICE(obj), otg_set_phy, 1);
     s->frame_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, otg_frame, s);
     s->bus_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, otg_bus, s);
     otg_core_reset(s);

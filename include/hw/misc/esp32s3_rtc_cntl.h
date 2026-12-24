@@ -22,6 +22,7 @@
 #define ESP32S3_RTC_CPU_RESET_GPIO    "cpu-reset"
 #define ESP32S3_RTC_CPU_STALL_GPIO    "cpu-stall"
 #define ESP32S3_RTC_CLK_UPDATE_GPIO   "clk-update"
+#define ESP32S3_RTC_USB_PHY_OTG_GPIO  "usb-phy-otg"
 
 typedef enum Esp32s3ResetCause {
     ESP32_POWERON_RESET = 1,
@@ -67,6 +68,7 @@ typedef struct Esp32s3RtcCntlState {
     qemu_irq cpu_reset_req[ESP32S3_CPU_COUNT];
     qemu_irq cpu_stall_req[ESP32S3_CPU_COUNT];
     qemu_irq clk_update;
+    qemu_irq usb_phy_otg;
     bool cpu_stall_state[ESP32S3_CPU_COUNT];
 
     uint32_t xtal_apb_freq;
@@ -81,6 +83,7 @@ typedef struct Esp32s3RtcCntlState {
     uint32_t options0_reg;
     uint64_t time_reg;
     uint32_t sw_cpu_stall_reg;
+    uint32_t usb_conf_reg;
     uint32_t scratch_reg[ESP32S3_RTC_CNTL_SCRATCH_REG_COUNT];
     Esp32s3ResetCause reset_cause[ESP32S3_CPU_COUNT];
     bool stat_vector_sel[ESP32S3_CPU_COUNT];
@@ -114,6 +117,10 @@ REG32(RTC_CNTL_CLK_CONF, 0x74)
     FIELD(RTC_CNTL_CLK_CONF, ANA_CLK_RTC_SEL, 30, 2)
     FIELD(RTC_CNTL_CLK_CONF, FAST_CLK_RTC_SEL, 29, 1)
     FIELD(RTC_CNTL_CLK_CONF, SOC_CLK_SEL, 27, 2)
+
+REG32(RTC_CNTL_USB_CONF, 0x120)
+    FIELD(RTC_CNTL_USB_CONF, SW_HW_USB_PHY_SEL, 20, 1)
+    FIELD(RTC_CNTL_USB_CONF, SW_USB_PHY_SEL, 19, 1)
 
 REG32(RTC_CNTL_SW_CPU_STALL, 0xbc)
     FIELD(RTC_CNTL_SW_CPU_STALL, PROCPU_C1, 26, 6)

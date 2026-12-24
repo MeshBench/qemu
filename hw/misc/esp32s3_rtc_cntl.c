@@ -24,6 +24,18 @@
 static void esp32s3_rtc_update_cpu_stall(Esp32s3RtcCntlState* s);
 static void esp32s3_rtc_update_clk(Esp32s3RtcCntlState* s);
 
+/*
+ * Which of the two USB controllers the pins go to. The eFuse chooses until
+ * software takes the choice, and no board here has that eFuse burnt, so it is
+ * the USB Serial/JTAG until firmware asks for the OTG controller.
+ */
+static void esp32s3_rtc_update_usb_phy(Esp32s3RtcCntlState *s)
+{
+    qemu_set_irq(s->usb_phy_otg,
+                 FIELD_EX32(s->usb_conf_reg, RTC_CNTL_USB_CONF, SW_HW_USB_PHY_SEL) &&
+                 FIELD_EX32(s->usb_conf_reg, RTC_CNTL_USB_CONF, SW_USB_PHY_SEL));
+}
+
 static uint64_t esp32s3_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size)
 {
     Esp32s3RtcCntlState *s = ESP32S3_RTC_CNTL(opaque);
@@ -64,6 +76,10 @@ static uint64_t esp32s3_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int si
 
     case A_RTC_CNTL_SW_CPU_STALL:
         r = s->sw_cpu_stall_reg;
+        break;
+
+    case A_RTC_CNTL_USB_CONF:
+        r = s->usb_conf_reg;
         break;
 
     case A_RTC_CNTL_STORE4:
@@ -136,6 +152,11 @@ static void esp32s3_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
         esp32s3_rtc_update_cpu_stall(s);
         break;
 
+    case A_RTC_CNTL_USB_CONF:
+        s->usb_conf_reg = value;
+        esp32s3_rtc_update_usb_phy(s);
+        break;
+
     case A_RTC_CNTL_STORE4:
     case A_RTC_CNTL_STORE5:
     case A_RTC_CNTL_STORE6:
@@ -200,6 +221,8 @@ static void esp32s3_rtc_cntl_reset_hold(Object *obj, ResetType type)
     s->time_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->scratch_reg[ESP32S3_RTC_XTAL_FREQ_STORE] =
         ESP32S3_XTAL_FREQ_MHZ | (ESP32S3_XTAL_FREQ_MHZ << 16);
+    s->usb_conf_reg = 0;
+    esp32s3_rtc_update_usb_phy(s);
 }
 
 static void esp32s3_rtc_cntl_realize(DeviceState *dev, Error **errp)
@@ -219,6 +242,7 @@ static void esp32s3_rtc_cntl_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_reset_req[0], ESP32S3_RTC_CPU_RESET_GPIO, ESP32S3_CPU_COUNT);
     qdev_init_gpio_out_named(DEVICE(sbd), &s->cpu_stall_req[0], ESP32S3_RTC_CPU_STALL_GPIO, ESP32S3_CPU_COUNT);
     qdev_init_gpio_out_named(DEVICE(sbd), &s->clk_update, ESP32S3_RTC_CLK_UPDATE_GPIO, 1);
+    qdev_init_gpio_out_named(DEVICE(sbd), &s->usb_phy_otg, ESP32S3_RTC_USB_PHY_OTG_GPIO, 1);
 
     for (int i = 0; i < ESP32S3_CPU_COUNT; ++i) {
         s->reset_cause[i] = ESP32_POWERON_RESET;
