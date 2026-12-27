@@ -24,6 +24,10 @@
         .set    REG_TASK_WAIT, 0x34
         .set    REG_SENT, 0x38
         .set    REG_TX_POWER, 0x3c
+        .set    REG_OSI, 0x40
+        .set    REG_SEM, 0x44
+        .set    REG_SEM_CREATE, 0x48
+        .set    REG_SEM_TAKE, 0x4c
 
         .section .text
         .literal_position
@@ -143,6 +147,53 @@ vhci_tx_power_get:
         entry   a1, 32
         l32r    a8, .Lregs
         l32i    a2, a8, REG_TX_POWER
+        retw
+
+        /* A framework that drives the controller's own calls, below ESP-IDF's
+         * wrappers for them, gives it a table of operating system calls
+         * first. The device reads the task and semaphore calls out of it. */
+        .align  4
+        .global vhci_osi_register       /* int (const osi_funcs_t *) */
+vhci_osi_register:
+        entry   a1, 32
+        l32r    a8, .Lregs
+        s32i    a2, a8, REG_OSI
+        memw
+        movi    a2, 0
+        retw
+
+        /* The controller's settings that mean nothing without its radio. */
+        .align  4
+        .global vhci_nothing            /* void (...) */
+vhci_nothing:
+        entry   a1, 32
+        retw
+
+        .align  4
+        .global vhci_yes                /* bool (...) */
+vhci_yes:
+        entry   a1, 32
+        movi    a2, 1
+        retw
+
+        /* That table has no sleep, so the task waits on a semaphore nobody
+         * gives. */
+        .align  4
+        .global vhci_sem_delay          /* void (uint32_t ticks) */
+vhci_sem_delay:
+        entry   a1, 32
+        l32r    a8, .Lregs
+        l32i    a10, a8, REG_SEM
+        bnez    a10, 7f
+        l32i    a9, a8, REG_SEM_CREATE
+        movi    a10, 1
+        movi    a11, 0
+        callx8  a9
+        l32r    a8, .Lregs
+        s32i    a10, a8, REG_SEM
+7:      l32i    a9, a8, REG_SEM_TAKE
+        mov     a11, a2
+        callx8  a9
         retw
 
         .align  4

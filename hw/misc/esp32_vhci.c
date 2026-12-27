@@ -52,7 +52,18 @@ enum {
     REG_TASK_WAIT = 0x34,
     REG_SENT = 0x38,
     REG_TX_POWER = 0x3c,
+    REG_OSI = 0x40,
+    REG_SEM = 0x44,
+    REG_SEM_CREATE = 0x48,
+    REG_SEM_TAKE = 0x4c,
 };
+
+/* Where the ESP32-S3 controller's table of operating system calls keeps the
+ * ones its task needs. */
+#define OSI_MAGIC         0xfadebead
+#define OSI_SEMPHR_CREATE 0x24
+#define OSI_SEMPHR_TAKE   0x34
+#define OSI_TASK_CREATE   0x64
 
 static void vhci_connect(Esp32VhciState *s);
 
@@ -135,6 +146,29 @@ static void vhci_send(Esp32VhciState *s, uint32_t ptr, uint32_t len)
     }
 }
 
+static uint32_t vhci_guest_word(uint32_t at)
+{
+    uint8_t b[4] = { 0 };
+
+    address_space_read(&address_space_memory, at, MEMTXATTRS_UNSPECIFIED, b, sizeof(b));
+    return ldl_le_p(b);
+}
+
+/* vhci_osi takes the calls the controller's task is made and put to sleep
+ * with from the table the firmware registers. */
+static void vhci_osi(Esp32VhciState *s, uint32_t table)
+{
+    if (vhci_guest_word(table) != OSI_MAGIC) {
+        warn_report("esp32-vhci: the table at 0x%08x is not the controller's", table);
+        return;
+    }
+    s->osi = table;
+    s->task_create = vhci_guest_word(table + OSI_TASK_CREATE);
+    s->sem_create = vhci_guest_word(table + OSI_SEMPHR_CREATE);
+    s->sem_take = vhci_guest_word(table + OSI_SEMPHR_TAKE);
+    s->task_delay = ESP32_VHCI_SEM_DELAY;
+}
+
 static uint64_t vhci_read(void *opaque, hwaddr addr, unsigned size)
 {
     Esp32VhciState *s = opaque;
@@ -163,6 +197,14 @@ static uint64_t vhci_read(void *opaque, hwaddr addr, unsigned size)
         return s->task_wait;
     case REG_TX_POWER:
         return s->tx_power;
+    case REG_OSI:
+        return s->osi;
+    case REG_SEM:
+        return s->sem;
+    case REG_SEM_CREATE:
+        return s->sem_create;
+    case REG_SEM_TAKE:
+        return s->sem_take;
     case REG_SENT: {
         /* Read once: the host is told it may send again after each packet,
          * and Zephyr's holds its next one until it is. */
@@ -201,6 +243,12 @@ static void vhci_write(void *opaque, hwaddr addr, uint64_t v, unsigned size)
         break;
     case REG_TX_POWER:
         s->tx_power = v;
+        break;
+    case REG_OSI:
+        vhci_osi(s, v);
+        break;
+    case REG_SEM:
+        s->sem = v;
         break;
     }
 }
@@ -251,6 +299,9 @@ static const struct {
     { "register_callback", ESP32_VHCI_HOST_REGISTER_CALLBACK },
     { "tx_power_set", ESP32_VHCI_TX_POWER_SET },
     { "tx_power_get", ESP32_VHCI_TX_POWER_GET },
+    { "osi_register", ESP32_VHCI_OSI_REGISTER },
+    { "nothing", ESP32_VHCI_NOTHING },
+    { "yes", ESP32_VHCI_YES },
 };
 
 static bool vhci_hooks(Esp32VhciState *s, Error **errp)
@@ -273,6 +324,7 @@ static bool vhci_hooks(Esp32VhciState *s, Error **errp)
     s->task_wait = 1;
     g_auto(GStrv) pairs = g_strsplit(s->hooks ? s->hooks : "", ";", -1);
 
+    bool from_table = false;
     for (int i = 0; pairs[i]; i++) {
         if (!*pairs[i]) {
             continue;
@@ -297,6 +349,7 @@ static bool vhci_hooks(Esp32VhciState *s, Error **errp)
         for (k = 0; k < ARRAY_SIZE(vhci_entries); k++) {
             if (!strcmp(kv[0], vhci_entries[k].name)) {
                 xtensa_redirect(at, vhci_entries[k].to);
+                from_table |= vhci_entries[k].to == ESP32_VHCI_OSI_REGISTER;
                 break;
             }
         }
@@ -305,7 +358,7 @@ static bool vhci_hooks(Esp32VhciState *s, Error **errp)
             return false;
         }
     }
-    if (!s->task_create || !s->task_delay) {
+    if (!from_table && (!s->task_create || !s->task_delay)) {
         error_setg(errp, "esp32-vhci: the controller's task needs task_create "
                    "and task_delay");
         return false;
@@ -351,6 +404,8 @@ static void vhci_reset(DeviceState *dev)
     s->sent = false;
     s->rx_len = 0;
     s->tx_power = 0;
+    s->osi = 0;
+    s->sem = 0;
 }
 
 static Property vhci_props[] = {
