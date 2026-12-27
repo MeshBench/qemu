@@ -125,7 +125,9 @@ static uint64_t i2s_read(void *opaque, hwaddr addr, unsigned size)
     ESP32S3I2sState *s = opaque;
 
     if (addr == STATE) {
-        return timer_pending(s->way[ESP_GDMA_OUT_IDX].timer) ? 0 : STATE_TX_IDLE;
+        /* Idle is having nothing left to play, not being stopped: a driver
+         * that plays a tone waits for this before it stops the transmitter. */
+        return s->way[ESP_GDMA_OUT_IDX].bytes ? 0 : STATE_TX_IDLE;
     }
     return addr / 4 < ESP32S3_I2S_REGS ? s->regs[addr / 4] : 0;
 }
