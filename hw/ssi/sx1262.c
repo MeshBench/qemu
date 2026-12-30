@@ -171,6 +171,9 @@ typedef struct {
     void (*deliver_frame)(vsx_chip *chip, const uint8_t *frame, size_t len);
     void (*transmit_finished)(vsx_chip *chip);
     size_t (*take_tx)(vsx_chip *chip, uint8_t *dst, size_t cap);
+    void (*set_last_signal)(vsx_chip *chip, float rssi_dbm, float snr_db);
+    void (*deliver_frame_failed)(vsx_chip *chip, const uint8_t *frame,
+                                 size_t len, uint8_t failure);
     void (*set_fem_enabled)(vsx_chip *chip, int enabled);
     void (*get_state)(const vsx_chip *chip, vsx_state *out);
     void (*get_counters)(const vsx_chip *chip, vsx_counters *out);
@@ -197,6 +200,8 @@ enum {
     ENGINE_TX_DONE      = 0x04, /* engine to node: your waveform has ended */
     ENGINE_CHANNEL_BUSY = 0x08, /* engine to node: somebody else is on the air */
     ENGINE_RADIO_STATS  = 0x09, /* node to engine: what the chip has been asked */
+    ENGINE_FRAME_FAILED = 0x0A, /* engine to node: a frame it could not read */
+    ENGINE_SIGNAL       = 0x0C, /* engine to node: what the next frame measured */
 };
 
 /* The stats record, whose layout the engine reads on length. */
@@ -211,6 +216,11 @@ enum {
 /* The record's last bytes, where the capabilities byte says so: the sync word,
  * then a byte whose lowest bit is inverted IQ. */
 #define ENGINE_CAP_NETWORK 0x20
+/* This device takes ENGINE_SIGNAL, and ENGINE_FRAME_FAILED with every reason
+ * the chip has numbered since ABI 1.8. */
+#define ENGINE_CAP_SIGNAL 0x10
+#define ENGINE_CAP_FAILED 0x07
+#define SX1262_ABI_RX_FAULTS 8
 #define ENGINE_NETWORK_LEN 3
 #define SX1262_ABI_INVERT_IQ 6
 
@@ -290,6 +300,8 @@ static bool sx1262_bind(SX1262Lib *lib, const char *path, Error **errp)
         { "vsx_deliver_frame",     (gpointer *)&lib->deliver_frame },
         { "vsx_transmit_finished", (gpointer *)&lib->transmit_finished },
         { "vsx_take_tx",           (gpointer *)&lib->take_tx },
+        { "vsx_set_last_signal",   (gpointer *)&lib->set_last_signal },
+        { "vsx_deliver_frame_failed", (gpointer *)&lib->deliver_frame_failed },
         { "vsx_set_fem_enabled",   (gpointer *)&lib->set_fem_enabled },
         { "vsx_get_state",         (gpointer *)&lib->get_state },
         { "vsx_get_counters",      (gpointer *)&lib->get_counters },
@@ -489,9 +501,9 @@ static void sx1262_send_stats(SX1262State *s)
         int64_t cpu_ms = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->start_ns) / SCALE_MS;
 
         sx1262_put32(&sb[43], ct.c.irq_suppressed);
-        /* No frame capabilities: this device takes neither the signal before each
-         * frame nor failed frames. */
-        sb[47] = 0;
+        /* What this device takes before, and in place of, a good frame. */
+        sb[47] = ENGINE_CAP_SIGNAL |
+                 (s->lib.minor >= SX1262_ABI_RX_FAULTS ? ENGINE_CAP_FAILED : 0);
         /* The two clocks. Running free, the chip is ticked on the engine's
          * time and the CPU on QEMU's virtual clock, which a busy host holds
          * back; in lockstep they are the same millisecond. */
@@ -617,6 +629,24 @@ static bool sx1262_engine_message(SX1262State *s)
          * withheld. */
         if (n > 0) {
             s->lib.deliver_frame(s->chip, payload, n);
+        }
+        break;
+
+    case ENGINE_FRAME_FAILED:
+        /* Why it failed, as the chip numbers it, then the frame. */
+        if (n > 1) {
+            s->lib.deliver_frame_failed(s->chip, payload + 1, n - 1, payload[0]);
+        }
+        break;
+
+    case ENGINE_SIGNAL:
+        /* RSSI then SNR, for the packet status the firmware reads back: int16,
+         * big-endian, in quarters of a decibel. */
+        if (n >= 4) {
+            int16_t rssi = (int16_t)((payload[0] << 8) | payload[1]);
+            int16_t snr = (int16_t)((payload[2] << 8) | payload[3]);
+
+            s->lib.set_last_signal(s->chip, rssi / 4.0f, snr / 4.0f);
         }
         break;
 
