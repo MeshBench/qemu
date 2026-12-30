@@ -529,6 +529,15 @@ struct Flash {
     /* Virtual time the erase or program under way finishes at. */
     int64_t busy_until;
 
+    /* What the area being erased held, for a power cut part way through. */
+    uint8_t *erasing;
+    uint32_t erasing_at;
+    uint32_t erasing_len;
+    int64_t erasing_ns;
+    int64_t cut_next_look;
+    /* And what the page being written held. */
+    uint8_t *page_was;
+
     const FlashPartInfo *pi;
 
 };
@@ -659,6 +668,101 @@ static void flash_count_erase(Flash *s, uint32_t offset, uint32_t len)
     fclose(f);
 }
 
+/*
+ * A power cut part way through an erase or a write. MeshBench asks for one by
+ * writing "now", "erase" or "write" to the file MESHBENCH_POWER_CUT names. The
+ * area is left half done, "<file>.done" says where, and QEMU ends.
+ */
+static bool power_cut_at(const char *when)
+{
+    const char *path = getenv("MESHBENCH_POWER_CUT");
+    char asked[8] = "";
+    FILE *f = path && *path ? fopen(path, "r") : NULL;
+
+    if (!f) {
+        return false;
+    }
+    if (fscanf(f, "%7s", asked) != 1) {
+        asked[0] = 0;
+    }
+    fclose(f);
+    return !strcmp(asked, when);
+}
+
+static void power_cut(Flash *s, const char *during, uint32_t offset)
+{
+    g_autofree char *done = g_strdup_printf("%s.done",
+                                            getenv("MESHBENCH_POWER_CUT"));
+    FILE *f;
+
+    if (s->blk) {
+        blk_drain(s->blk);
+    }
+    f = fopen(done, "w");
+    if (f) {
+        fprintf(f, "%s at 0x%X", during, offset);
+        fclose(f);
+    }
+    _exit(0);
+}
+
+/* Each bit of an unfinished erase has either risen to one or not. */
+static void power_cut_erase(Flash *s, double share)
+{
+    g_autoptr(GRand) rand = g_rand_new_with_seed(s->erasing_at / (4 * KiB) + 1);
+    uint32_t i;
+    int bit;
+
+    for (i = 0; i < s->erasing_len; i++) {
+        uint8_t left = s->erasing[i];
+
+        for (bit = 0; bit < 8; bit++) {
+            if (g_rand_double(rand) < share) {
+                left |= 1 << bit;
+            }
+        }
+        s->storage[s->erasing_at + i] = left;
+    }
+    flash_sync_area(s, s->erasing_at, s->erasing_len);
+    power_cut(s, "the erase of the flash", s->erasing_at);
+}
+
+/* The first half of what the write changes is in, and the rest not begun. */
+static void power_cut_write(Flash *s)
+{
+    uint32_t size = s->pi->page_size, first = 0, last = size - 1;
+    uint32_t at = s->dirty_page * size;
+    uint8_t *now = s->storage + at;
+
+    while (first < size && now[first] == s->page_was[first]) {
+        first++;
+    }
+    while (last > first && now[last] == s->page_was[last]) {
+        last--;
+    }
+    if (first < size) {
+        first += (last - first + 1) / 2;
+        memcpy(now + first, s->page_was + first, last + 1 - first);
+    }
+    flash_sync_page(s, s->dirty_page);
+    power_cut(s, "a write to the flash", at);
+}
+
+/* Firmware polls a busy part without pause, so look once a millisecond. */
+static void power_cut_look(Flash *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->erasing || now >= s->busy_until || now < s->cut_next_look) {
+        return;
+    }
+    s->cut_next_look = now + SCALE_MS;
+    if (power_cut_at("now")) {
+        power_cut_erase(s, 1.0 - MIN(1.0, (double)(s->busy_until - now) /
+                                          s->erasing_ns));
+    }
+}
+
 static void flash_erase(Flash *s, int offset, FlashCMD cmd)
 {
     uint32_t len;
@@ -707,12 +811,20 @@ static void flash_erase(Flash *s, int offset, FlashCMD cmd)
         qemu_log_mask(LOG_GUEST_ERROR, "M25P80: erase with write protect!\n");
         return;
     }
+    s->erasing = g_realloc(s->erasing, len);
+    s->erasing_at = offset;
+    s->erasing_len = len;
+    memcpy(s->erasing, s->storage + offset, len);
     memset(s->storage + offset, 0xff, len);
     flash_sync_area(s, offset, len);
     flash_busy(s, len <= 4 * KiB ? FLASH_ERASE_4K_US :
                   len <= 32 * KiB ? FLASH_ERASE_32K_US :
                   FLASH_ERASE_64K_US * (len / (64 * KiB)));
     flash_count_erase(s, offset, len);
+    s->erasing_ns = MAX(1, s->busy_until - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    if (power_cut_at("erase")) {
+        power_cut_erase(s, 0.5);
+    }
     /* The part drops the write enable latch as an erase finishes. */
     s->write_enable = false;
 }
@@ -762,6 +874,12 @@ void flash_write8(Flash *s, uint32_t addr, uint8_t data)
 
     if ((prev ^ data) & data) {
         trace_m25p80_programming_zero_to_one(s, addr, prev, data);
+    }
+
+    if (s->dirty_page != page) {
+        s->page_was = g_realloc(s->page_was, s->pi->page_size);
+        memcpy(s->page_was, s->storage + page * s->pi->page_size,
+               s->pi->page_size);
     }
 
     if (s->pi->flags & EEPROM) {
@@ -1432,6 +1550,7 @@ static void decode_new_cmd(Flash *s, uint32_t value)
 
     case RDSR:
         s->data[0] = (!!s->write_enable) << 1;
+        power_cut_look(s);
         s->data[0] |= flash_is_busy(s);
         s->data[0] |= (!!s->status_register_write_disabled) << 7;
         s->data[0] |= (!!s->block_protect0) << 2;
@@ -1660,6 +1779,9 @@ static int m25p80_cs(SSIPeripheral *ss, bool select)
         if (s->state == STATE_PAGE_PROGRAM && !s->aai_enable) {
             s->write_enable = false;
             flash_busy(s, FLASH_PROGRAM_US);
+            if (s->dirty_page >= 0 && power_cut_at("write")) {
+                power_cut_write(s);
+            }
         }
         s->len = 0;
         s->pos = 0;
