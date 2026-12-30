@@ -625,6 +625,40 @@ static bool flash_is_busy(Flash *s)
     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->busy_until;
 }
 
+/*
+ * Count an erase of each 4 KiB sector in the file MESHBENCH_FLASH_WEAR names,
+ * as little-endian 32-bit counts, so MeshBench can say how worn the chip is.
+ */
+static void flash_count_erase(Flash *s, uint32_t offset, uint32_t len)
+{
+    const char *path = getenv("MESHBENCH_FLASH_WEAR");
+    uint32_t i;
+    FILE *f;
+
+    if (!path || !*path) {
+        return;
+    }
+    f = fopen(path, "r+b");
+    if (!f) {
+        f = fopen(path, "w+b");
+    }
+    if (!f) {
+        return;
+    }
+    for (i = offset / (4 * KiB); i < (offset + len) / (4 * KiB); i++) {
+        uint8_t b[4] = { 0 };
+
+        fseek(f, i * sizeof(b), SEEK_SET);
+        if (fread(b, sizeof(b), 1, f) != 1) {
+            memset(b, 0, sizeof(b));
+        }
+        stl_le_p(b, ldl_le_p(b) + 1);
+        fseek(f, i * sizeof(b), SEEK_SET);
+        fwrite(b, sizeof(b), 1, f);
+    }
+    fclose(f);
+}
+
 static void flash_erase(Flash *s, int offset, FlashCMD cmd)
 {
     uint32_t len;
@@ -678,6 +712,7 @@ static void flash_erase(Flash *s, int offset, FlashCMD cmd)
     flash_busy(s, len <= 4 * KiB ? FLASH_ERASE_4K_US :
                   len <= 32 * KiB ? FLASH_ERASE_32K_US :
                   FLASH_ERASE_64K_US * (len / (64 * KiB)));
+    flash_count_erase(s, offset, len);
     /* The part drops the write enable latch as an erase finishes. */
     s->write_enable = false;
 }
