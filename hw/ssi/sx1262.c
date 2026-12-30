@@ -169,6 +169,8 @@ typedef struct {
     void (*tick)(vsx_chip *chip, uint64_t now_ms);
     void (*set_channel_busy)(vsx_chip *chip, int busy);
     void (*set_channel_level)(vsx_chip *chip, float dbm);
+    void (*frame_started)(vsx_chip *chip, const uint8_t *frame, size_t len);
+    void (*set_strict_receive)(vsx_chip *chip, int on);
     void (*deliver_frame)(vsx_chip *chip, const uint8_t *frame, size_t len);
     void (*transmit_finished)(vsx_chip *chip);
     size_t (*take_tx)(vsx_chip *chip, uint8_t *dst, size_t cap);
@@ -202,6 +204,7 @@ enum {
     ENGINE_CHANNEL_BUSY = 0x08, /* engine to node: somebody else is on the air */
     ENGINE_RADIO_STATS  = 0x09, /* node to engine: what the chip has been asked */
     ENGINE_FRAME_FAILED = 0x0A, /* engine to node: a frame it could not read */
+    ENGINE_FRAME_STARTED = 0x0B, /* engine to node: a frame begins, and when */
     ENGINE_SIGNAL       = 0x0C, /* engine to node: what the next frame measured */
 };
 
@@ -222,8 +225,18 @@ enum {
 #define ENGINE_CAP_SIGNAL 0x10
 #define ENGINE_CAP_FAILED 0x07
 #define SX1262_ABI_RX_FAULTS 8
+/* And ENGINE_FRAME_STARTED, in lockstep only: free running, the firmware is
+ * not where the engine is when a frame begins. */
+#define ENGINE_CAP_FRAME_STARTED 0x08
 #define ENGINE_NETWORK_LEN 3
 #define SX1262_ABI_INVERT_IQ 6
+
+/* A frame whose carrier begins at a millisecond the chip has not reached. */
+typedef struct SX1262Start {
+    uint32_t at_ms;
+    size_t len;
+    uint8_t frame[];
+} SX1262Start;
 
 struct SX1262State {
     SSIPeripheral parent_obj;
@@ -253,6 +266,7 @@ struct SX1262State {
     uint32_t granted;           /* the furthest instant the engine allowed */
     bool ack_due;
     uint32_t ack_to;
+    GQueue starts;              /* of SX1262Start, soonest first */
 
     bool cs_active;
     bool fem_level;
@@ -349,6 +363,14 @@ static bool sx1262_bind(SX1262Lib *lib, const char *path, Error **errp)
         !g_module_symbol(lib->module, "vsx_set_channel_level",
                          (gpointer *)&lib->set_channel_level)) {
         lib->set_channel_level = NULL;
+    }
+    if (minor < 9 ||
+        !g_module_symbol(lib->module, "vsx_frame_started",
+                         (gpointer *)&lib->frame_started) ||
+        !g_module_symbol(lib->module, "vsx_set_strict_receive",
+                         (gpointer *)&lib->set_strict_receive)) {
+        lib->frame_started = NULL;
+        lib->set_strict_receive = NULL;
     }
     return true;
 }
@@ -509,7 +531,9 @@ static void sx1262_send_stats(SX1262State *s)
         sx1262_put32(&sb[43], ct.c.irq_suppressed);
         /* What this device takes before, and in place of, a good frame. */
         sb[47] = ENGINE_CAP_SIGNAL |
-                 (s->lib.minor >= SX1262_ABI_RX_FAULTS ? ENGINE_CAP_FAILED : 0);
+                 (s->lib.minor >= SX1262_ABI_RX_FAULTS ? ENGINE_CAP_FAILED : 0) |
+                 (s->lockstep && s->lib.frame_started ?
+                  ENGINE_CAP_FRAME_STARTED : 0);
         /* The two clocks. Running free, the chip is ticked on the engine's
          * time and the CPU on QEMU's virtual clock, which a busy host holds
          * back; in lockstep they are the same millisecond. */
@@ -645,6 +669,18 @@ static bool sx1262_engine_message(SX1262State *s)
         }
         break;
 
+    case ENGINE_FRAME_STARTED:
+        /* The millisecond its carrier begins, big-endian, then the frame. */
+        if (n > 4 && s->lockstep && s->lib.frame_started) {
+            SX1262Start *f = g_malloc(sizeof(*f) + n - 4);
+
+            f->at_ms = ldl_be_p(payload);
+            f->len = n - 4;
+            memcpy(f->frame, payload + 4, f->len);
+            g_queue_push_tail(&s->starts, f);
+        }
+        break;
+
     case ENGINE_SIGNAL:
         /* RSSI then SNR, for the packet status the firmware reads back: int16,
          * big-endian, in quarters of a decibel. */
@@ -770,6 +806,22 @@ static void sx1262_release(SX1262State *s)
 {
     s->lockstep = false;
     s->ack_due = false;
+    g_queue_clear_full(&s->starts, g_free);
+    if (s->chip && s->lib.set_strict_receive) {
+        s->lib.set_strict_receive(s->chip, 0);
+    }
+}
+
+/* Tells the chip of each frame whose carrier has begun by now. */
+static void sx1262_start_frames(SX1262State *s)
+{
+    SX1262Start *f;
+
+    while ((f = g_queue_peek_head(&s->starts)) && f->at_ms <= s->sim_ms) {
+        g_queue_pop_head(&s->starts);
+        s->lib.frame_started(s->chip, f->frame, f->len);
+        g_free(f);
+    }
 }
 
 /*
@@ -811,6 +863,7 @@ static void sx1262_lockstep_ms(void *opaque)
 
     s->sim_ms++;
     s->lib.tick(s->chip, s->sim_ms);
+    sx1262_start_frames(s);
     sx1262_drain_tx(s);
     timer_mod(s->ms_timer, s->start_ns + (int64_t)(s->sim_ms + 1) * SCALE_MS);
     sx1262_ack_if_reached(s);
@@ -1029,6 +1082,11 @@ static void sx1262_realize(SSIPeripheral *dev, Error **errp)
     qemu_set_irq(s->dio1_out, 0);
 
     if (s->lockstep) {
+        /* One clock for the firmware and the engine, so a receiver that was
+         * not listening for the whole of a frame has missed it. */
+        if (s->lib.set_strict_receive) {
+            s->lib.set_strict_receive(s->chip, 1);
+        }
         s->ms_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sx1262_lockstep_ms, s);
         timer_mod(s->ms_timer, s->start_ns + SCALE_MS);
     }
