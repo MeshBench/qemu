@@ -96,6 +96,18 @@ typedef struct {
     uint8_t fallback_mode;
     uint8_t regulator_mode;     /* 0 LDO, 1 DC-DC: receive costs nearly twice
                                  * as much on the first */
+    uint8_t dio2_as_rf_switch;
+    uint8_t dio3_as_tcxo;
+    uint8_t pa_duty_cycle;
+    uint8_t pa_hp_max;
+    uint8_t pa_device_sel;
+    uint8_t symb_num_timeout;
+    uint8_t stop_timer_on_preamble;
+    uint8_t tx_continuous_wave;
+    uint8_t tx_infinite_preamble;
+    uint8_t header_implicit;
+    uint8_t crc_on;
+    uint8_t invert_iq;          /* ABI 1.6 */
 } vsx_state;
 
 typedef struct {
@@ -196,6 +208,11 @@ enum {
 #define ENGINE_STATS_FULL 57
 #define ENGINE_POWER_LEN (9 * 8 + 3 * 4 + 40 * 4 + 8 + 4 + 1)
 #define SX1262_ABI_IRQ_SUPPRESSED 4
+/* The record's last bytes, where the capabilities byte says so: the sync word,
+ * then a byte whose lowest bit is inverted IQ. */
+#define ENGINE_CAP_NETWORK 0x20
+#define ENGINE_NETWORK_LEN 3
+#define SX1262_ABI_INVERT_IQ 6
 
 struct SX1262State {
     SSIPeripheral parent_obj;
@@ -426,7 +443,8 @@ static void sx1262_send_stats(SX1262State *s)
 {
     SX1262StateBuf st = { };
     SX1262CountersBuf ct = { };
-    uint8_t sb[ENGINE_STATS_FULL + ENGINE_POWER_LEN + 8] = { };
+    uint8_t sb[ENGINE_STATS_FULL + ENGINE_POWER_LEN + 8 +
+               ENGINE_NETWORK_LEN] = { };
     size_t len = ENGINE_STATS_LEN;
 
     s->lib.get_state(s->chip, &st.s);
@@ -471,7 +489,7 @@ static void sx1262_send_stats(SX1262State *s)
         int64_t cpu_ms = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->start_ns) / SCALE_MS;
 
         sx1262_put32(&sb[43], ct.c.irq_suppressed);
-        /* No capabilities: this device takes neither the signal before each
+        /* No frame capabilities: this device takes neither the signal before each
          * frame nor failed frames. */
         sb[47] = 0;
         /* The two clocks. Running free, the chip is ticked on the engine's
@@ -487,6 +505,12 @@ static void sx1262_send_stats(SX1262State *s)
             sx1262_put32(&sb[len], sx1262_ram_used(s));
             sx1262_put32(&sb[len + 4], s->ram ? s->ram_size : 0);
             len += 8;
+        }
+        if (s->lib.minor >= SX1262_ABI_INVERT_IQ) {
+            sb[47] |= ENGINE_CAP_NETWORK;
+            sx1262_put16(&sb[len], st.s.sync_word);
+            sb[len + 2] = st.s.invert_iq ? 1 : 0;
+            len += ENGINE_NETWORK_LEN;
         }
     }
 
