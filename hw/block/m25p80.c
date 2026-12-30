@@ -23,6 +23,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/timer.h"
 #include "sysemu/block-backend.h"
 #include "hw/block/block.h"
 #include "hw/block/flash.h"
@@ -525,6 +526,9 @@ struct Flash {
 
     int64_t dirty_page;
 
+    /* Virtual time the erase or program under way finishes at. */
+    int64_t busy_until;
+
     const FlashPartInfo *pi;
 
 };
@@ -602,6 +606,25 @@ static inline void flash_sync_area(Flash *s, int64_t off, int64_t len)
     blk_aio_pwritev(s->blk, off, iov, 0, blk_sync_complete, iov);
 }
 
+/*
+ * How long the part is busy, in microseconds. Typical figures from the
+ * GD25Q64C data sheet; other 3 V parts are near them.
+ */
+#define FLASH_PROGRAM_US      600
+#define FLASH_ERASE_4K_US     50000
+#define FLASH_ERASE_32K_US    150000
+#define FLASH_ERASE_64K_US    200000
+
+static void flash_busy(Flash *s, int64_t us)
+{
+    s->busy_until = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + us * SCALE_US;
+}
+
+static bool flash_is_busy(Flash *s)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->busy_until;
+}
+
 static void flash_erase(Flash *s, int offset, FlashCMD cmd)
 {
     uint32_t len;
@@ -652,6 +675,9 @@ static void flash_erase(Flash *s, int offset, FlashCMD cmd)
     }
     memset(s->storage + offset, 0xff, len);
     flash_sync_area(s, offset, len);
+    flash_busy(s, len <= 4 * KiB ? FLASH_ERASE_4K_US :
+                  len <= 32 * KiB ? FLASH_ERASE_32K_US :
+                  FLASH_ERASE_64K_US * (len / (64 * KiB)));
     /* The part drops the write enable latch as an erase finishes. */
     s->write_enable = false;
 }
@@ -1371,6 +1397,7 @@ static void decode_new_cmd(Flash *s, uint32_t value)
 
     case RDSR:
         s->data[0] = (!!s->write_enable) << 1;
+        s->data[0] |= flash_is_busy(s);
         s->data[0] |= (!!s->status_register_write_disabled) << 7;
         s->data[0] |= (!!s->block_protect0) << 2;
         s->data[0] |= (!!s->block_protect1) << 3;
@@ -1597,6 +1624,7 @@ static int m25p80_cs(SSIPeripheral *ss, bool select)
          * is told to stop. */
         if (s->state == STATE_PAGE_PROGRAM && !s->aai_enable) {
             s->write_enable = false;
+            flash_busy(s, FLASH_PROGRAM_US);
         }
         s->len = 0;
         s->pos = 0;
