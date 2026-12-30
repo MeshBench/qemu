@@ -218,7 +218,9 @@ enum {
 #define ENGINE_POWER_LEN (9 * 8 + 3 * 4 + 40 * 4 + 8 + 4 + 1)
 #define SX1262_ABI_IRQ_SUPPRESSED 4
 /* The record's last bytes, where the capabilities byte says so: the sync word,
- * then a byte whose lowest bit is inverted IQ. */
+ * then a byte of flags. From the lowest: inverted IQ, the rest are filled in,
+ * no header, no CRC, low data rate optimisation. */
+#define ENGINE_FRAMING_REPORTED 0x02
 #define ENGINE_CAP_NETWORK 0x20
 /* This device takes ENGINE_SIGNAL, and ENGINE_FRAME_FAILED with every reason
  * the chip has numbered since ABI 1.8. */
@@ -551,7 +553,10 @@ static void sx1262_send_stats(SX1262State *s)
         if (s->lib.minor >= SX1262_ABI_INVERT_IQ) {
             sb[47] |= ENGINE_CAP_NETWORK;
             sx1262_put16(&sb[len], st.s.sync_word);
-            sb[len + 2] = st.s.invert_iq ? 1 : 0;
+            sb[len + 2] = (st.s.invert_iq ? 0x01 : 0) | ENGINE_FRAMING_REPORTED |
+                          (st.s.header_implicit ? 0x04 : 0) |
+                          (st.s.crc_on ? 0 : 0x08) |
+                          (st.s.low_data_rate_optimize ? 0x10 : 0);
             len += ENGINE_NETWORK_LEN;
         }
     }
