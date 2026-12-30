@@ -168,6 +168,7 @@ typedef struct {
     int (*busy)(const vsx_chip *chip);
     void (*tick)(vsx_chip *chip, uint64_t now_ms);
     void (*set_channel_busy)(vsx_chip *chip, int busy);
+    void (*set_channel_level)(vsx_chip *chip, float dbm);
     void (*deliver_frame)(vsx_chip *chip, const uint8_t *frame, size_t len);
     void (*transmit_finished)(vsx_chip *chip);
     size_t (*take_tx)(vsx_chip *chip, uint8_t *dst, size_t cap);
@@ -343,6 +344,11 @@ static bool sx1262_bind(SX1262Lib *lib, const char *path, Error **errp)
     if (minor < 10 ||
         !g_module_symbol(lib->module, "vsx_get_power", (gpointer *)&lib->get_power)) {
         lib->get_power = NULL;
+    }
+    if (minor < 11 ||
+        !g_module_symbol(lib->module, "vsx_set_channel_level",
+                         (gpointer *)&lib->set_channel_level)) {
+        lib->set_channel_level = NULL;
     }
     return true;
 }
@@ -656,6 +662,11 @@ static bool sx1262_engine_message(SX1262State *s)
 
     case ENGINE_CHANNEL_BUSY:
         if (n >= 1) {
+            /* The level follows as int16 quarter-dBm, if the engine sends it. */
+            if (n >= 3 && s->lib.set_channel_level) {
+                int16_t level = (int16_t)((payload[1] << 8) | payload[2]);
+                s->lib.set_channel_level(s->chip, level / 4.0f);
+            }
             s->lib.set_channel_busy(s->chip, payload[0] != 0);
         }
         break;
